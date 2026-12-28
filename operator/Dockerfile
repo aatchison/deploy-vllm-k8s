@@ -1,7 +1,9 @@
 # Pinned by digest for reproducible builds and supply-chain hardening.
-# Tag/digest pair as of resolution: golang:1.26.8 (trivy flagged 11 HIGH stdlib
-# CVEs in 1.26.3, all fixed <= 1.26.6). Bump via Dependabot's docker ecosystem.
-FROM golang:1.26.8@sha256:3c3e25a4da13fd0478eed2df1eb35a0e667094a7124d3993a6a1d30f71c17e79 AS builder
+# Tag/digest pair as of resolution: golang:1.26.12 (multi-arch index digest;
+# 1.26.8 carried 8 fixable HIGH stdlib CVEs — CVE-2026-111943, -78667, -78669,
+# -97031, -97044, -97048, -97049, -97053 — all fixed in 1.26.12). Bump via
+# Dependabot's docker ecosystem.
+FROM golang:1.26.12@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS builder
 WORKDIR /workspace
 
 COPY go.mod go.sum* ./
