@@ -9,6 +9,7 @@ import (
 	"net"
 	"reflect"
 	"strconv"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -54,6 +55,28 @@ func toApplyConfiguration(obj runtime.Object) (runtime.ApplyConfiguration, error
 // object, so the marker advances atomically with the write it describes: a
 // failed apply never records it, and the next reconcile retries.
 const desiredHashAnnotation = "vllm.aatchison.io/desired-hash"
+
+// lastApplyTimeAnnotation records the RFC3339 timestamp of the operator's last
+// successful SSA apply of an object. Like desiredHashAnnotation it is a marker,
+// not desired content: it is excluded from the content hash (see
+// contentWithoutMarkers) so stamping a fresh time on every apply cannot move the
+// hash, and it rides the same SSA write so the marker advances atomically with
+// the apply it describes. It backs the resync safety net in applyIfChanged.
+const lastApplyTimeAnnotation = "vllm.aatchison.io/last-applied-at"
+
+// applyResyncPeriod bounds the resync safety net: even when the content hash
+// matches and the subset comparison is satisfied, applyIfChanged re-applies once
+// this long has elapsed since its last apply. The subset comparison is a
+// conservative one-way check — it proves every field this render asserts is
+// present in live, but it cannot see every way live can differ (an extra key in
+// a granular list element, a field the operator no longer renders that the hash
+// also missed). Forcing an apply on this period guarantees any such drift is
+// corrected within the period instead of being skipped forever, while still
+// cutting steady-state writes from one per reconcile (~every 6s) to one per
+// period. A value that is too small re-introduces write churn; too large widens
+// the window in which missed drift survives. 10 minutes is the reviewed
+// compromise.
+const applyResyncPeriod = 10 * time.Minute
 
 // applyIfChanged issues the SSA apply of ac only when the live object at the
 // desired object's key does not already reflect the desired configuration.
@@ -111,15 +134,19 @@ func applyIfChanged(ctx context.Context, c client.Client, live, desired client.O
 	if !ok {
 		return apply()
 	}
-	// Stamp the fixed-point content hash onto the payload (the map is owned
-	// by this freshly built apply configuration; mutating it here is the only
-	// way the annotation rides the SSA write).
+	// Stamp the fixed-point content hash and the last-apply timestamp onto the
+	// payload (the map is owned by this freshly built apply configuration;
+	// mutating it here is the only way the annotations ride the SSA write). The
+	// hash is computed BEFORE either marker is stamped, and both markers are
+	// excluded from the digest (contentWithoutMarkers), so the hash is a fixed
+	// point across reconciles even though the timestamp changes on every apply.
 	hash, err := desiredContentHash(desiredU)
 	if err != nil {
 		// Cannot fingerprint this render — do not guess. Pre-fix behaviour.
 		return apply()
 	}
 	stampDesiredHash(desiredU, hash)
+	stampLastApplyTime(desiredU, time.Now())
 
 	key := client.ObjectKeyFromObject(desired)
 	if err := c.Get(ctx, key, live); err != nil {
@@ -146,9 +173,26 @@ func applyIfChanged(ctx context.Context, c client.Client, live, desired client.O
 	if liveHash, ok := desiredHashOf(liveU); !ok || liveHash != hash {
 		return apply()
 	}
-	// Gate 2: the live object must still realize every asserted field
-	// (drift correction).
-	if satisfiedBy(liveU, desiredU) {
+	// Gate 2: the resync safety net. Even with a matching hash and a subset
+	// comparison that passes, force an apply once applyResyncPeriod has elapsed
+	// since the last apply. The subset check is one-way — it proves every field
+	// this render asserts is present in live, but cannot see every way live can
+	// differ — so this bounds how long any drift the comparator misses survives
+	// instead of letting a false skip strand it forever, while still cutting
+	// steady-state writes from one per reconcile to one per period.
+	if resyncOverdue(liveU) {
+		log.FromContext(ctx).V(1).Info("ssa apply re-issued: last apply older than resync period",
+			"key", key, "resyncPeriod", applyResyncPeriod.String())
+		return apply()
+	}
+	// Gate 3: the live object must still realize every asserted field
+	// (drift correction). The marker annotations are stripped from the desired
+	// side first: they are operational markers, not asserted content, and
+	// lastApplyTimeAnnotation in particular has no fixed point (it is re-stamped
+	// on every apply), so leaving it in the comparison would mismatch the live
+	// marker on every reconcile and force an apply forever. Both markers are
+	// still verified by their own gates above (Gate 1 hash, Gate 2 resync).
+	if satisfiedBy(liveU, contentWithoutMarkers(desiredU)) {
 		log.FromContext(ctx).V(1).Info("ssa apply skipped, live object already satisfies desired state",
 			"key", key)
 		return nil
@@ -157,13 +201,14 @@ func applyIfChanged(ctx context.Context, c client.Client, live, desired client.O
 }
 
 // desiredContentHash returns the SHA-256 (hex) of the canonical JSON of the
-// desired content, EXCLUDING desiredHashAnnotation so the stamped value is a
-// fixed point: hashing the content of the previous render (annotation
-// included) would never match the content of the next one. encoding/json
-// sorts map keys at every level, so the byte string — and therefore the hash
-// — is deterministic for identical content.
+// desired content, EXCLUDING the marker annotations (desiredHashAnnotation and
+// lastApplyTimeAnnotation) so the stamped values are fixed points: hashing the
+// content of the previous render (markers included) would never match the
+// content of the next one, and lastApplyTimeAnnotation changes on every apply.
+// encoding/json sorts map keys at every level, so the byte string — and
+// therefore the hash — is deterministic for identical content.
 func desiredContentHash(u map[string]any) (string, error) {
-	b, err := json.Marshal(contentWithoutDesiredHash(u))
+	b, err := json.Marshal(contentWithoutMarkers(u))
 	if err != nil {
 		return "", err
 	}
@@ -171,11 +216,12 @@ func desiredContentHash(u map[string]any) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// contentWithoutDesiredHash returns u with metadata.annotations minus
-// desiredHashAnnotation, copying only the maps it modifies so the caller's
-// object is never mutated. All other nesting is shared (read-only) — the
-// annotation chain is the only part applyIfChanged ever rewrites.
-func contentWithoutDesiredHash(u map[string]any) map[string]any {
+// contentWithoutMarkers returns u with metadata.annotations minus the marker
+// annotations (desiredHashAnnotation, lastApplyTimeAnnotation), copying only the
+// maps it modifies so the caller's object is never mutated. All other nesting is
+// shared (read-only) — the annotation chain is the only part applyIfChanged ever
+// rewrites, and the markers are the only annotations it writes.
+func contentWithoutMarkers(u map[string]any) map[string]any {
 	clone := make(map[string]any, len(u))
 	for k, v := range u {
 		clone[k] = v
@@ -189,16 +235,18 @@ func contentWithoutDesiredHash(u map[string]any) map[string]any {
 		metaClone[k] = v
 	}
 	if ann, ok := metaClone["annotations"].(map[string]any); ok {
-		if _, present := ann[desiredHashAnnotation]; present {
+		_, hasHash := ann[desiredHashAnnotation]
+		_, hasTime := ann[lastApplyTimeAnnotation]
+		if hasHash || hasTime {
 			annClone := make(map[string]any, len(ann))
 			for k, v := range ann {
-				if k == desiredHashAnnotation {
+				if k == desiredHashAnnotation || k == lastApplyTimeAnnotation {
 					continue
 				}
 				annClone[k] = v
 			}
 			if len(annClone) == 0 {
-				// The annotation was the only entry: drop the key entirely so
+				// The markers were the only entries: drop the key entirely so
 				// the digest matches the pre-stamp content (fixed point).
 				delete(metaClone, "annotations")
 			} else {
@@ -242,6 +290,60 @@ func desiredHashOf(u map[string]any) (string, bool) {
 	return v, ok
 }
 
+// stampLastApplyTime sets metadata.annotations[lastApplyTimeAnnotation] to t
+// (RFC3339, UTC) on u, creating the maps as needed. u is the apply
+// configuration's own content map, so the marker rides the SSA write and
+// advances atomically with the apply it describes.
+func stampLastApplyTime(u map[string]any, t time.Time) {
+	meta, ok := u["metadata"].(map[string]any)
+	if !ok {
+		meta = make(map[string]any)
+		u["metadata"] = meta
+	}
+	ann, ok := meta["annotations"].(map[string]any)
+	if !ok {
+		ann = make(map[string]any)
+		meta["annotations"] = ann
+	}
+	ann[lastApplyTimeAnnotation] = t.UTC().Format(time.RFC3339)
+}
+
+// lastApplyTimeOf reads metadata.annotations[lastApplyTimeAnnotation] as a
+// time; the bool is false when the object carries no marker or it does not
+// parse (e.g. it predates the resync gate).
+func lastApplyTimeOf(u map[string]any) (time.Time, bool) {
+	meta, ok := u["metadata"].(map[string]any)
+	if !ok {
+		return time.Time{}, false
+	}
+	ann, ok := meta["annotations"].(map[string]any)
+	if !ok {
+		return time.Time{}, false
+	}
+	v, ok := ann[lastApplyTimeAnnotation].(string)
+	if !ok {
+		return time.Time{}, false
+	}
+	ts, err := time.Parse(time.RFC3339, v)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return ts, true
+}
+
+// resyncOverdue reports whether the resync safety net must fire: the live
+// object's last apply is older than applyResyncPeriod, or was never recorded
+// (an object that predates the marker). Either way an apply is issued so the
+// marker is (re-)established and any drift the subset comparison missed is
+// corrected within the period.
+func resyncOverdue(liveU map[string]any) bool {
+	ts, ok := lastApplyTimeOf(liveU)
+	if !ok {
+		return true
+	}
+	return time.Since(ts) > applyResyncPeriod
+}
+
 // unstructuredContent recovers the unstructured map wrapped by
 // client.ApplyConfigurationFromUnstructured. The bool is false for any other
 // ApplyConfiguration implementation — callers must treat that as
@@ -275,13 +377,39 @@ func unstructuredContent(ac runtime.ApplyConfiguration) (map[string]any, bool) {
 // immutable pod-selection identity and likewise takes no server defaults, so it
 // is compared exactly too.
 //
+// The credential projections are the second member of this class. Both instance
+// controllers render a Deployment whose HF-token (and optional API-key) volume
+// is a SecretVolumeSource whose Items the builder emits as a complete
+// []KeyToPath{key, path} — no per-item Mode, which the file inherits from the
+// volume's DefaultMode (0400). The v1 OpenAPI schema marks
+// SecretVolumeSource.Items an atomic list (x-kubernetes-list-type: atomic), and
+// the API server injects no per-item default, so an item's optional Mode is an
+// EXTRA live key. The subset comparison walks only desired keys, so it cannot
+// see that extra key: a second field manager adding mode 0777 to an item leaves
+// the desired hash, list length, key, path and volume default unchanged, and the
+// skip gate would suppress the correction forever, leaving the credential file
+// world-readable to anything with access to the mount (review vllmop-189-nlb
+// P2). Exact equality on the items list forces exactly one corrective apply,
+// whose forced SSA restores the rendered items (dropping the override), and the
+// next reconcile skips. volumes is a granular list (merge key name), so every
+// volume element inherits the list's path and the items path below is stable
+// across all of them; the non-secret volumes (models, dshm) carry no secret key
+// and never reach it.
+//
 // Criteria for adding a path here: (a) the operator's builder renders the field
 // as a complete value, (b) the API server injects no defaults inside it (exact
 // equality must not mismatch a healthy object), and (c) an extra live entry
 // would change the field's semantics. Fields failing (b) — containers, ports,
-// tolerations, env — keep the tolerant per-element subset comparison.
+// tolerations, env — keep the tolerant per-element subset comparison. Any atomic
+// field the builder renders but that is not listed here is still corrected
+// within applyResyncPeriod by the resync safety net in applyIfChanged, so a
+// missed path is a bounded delay, not a permanent skip.
 var atomicFieldPaths = map[string]bool{
 	"spec.selector": true,
+	// HF-token and API-key credential projections (see the doc above). The
+	// path is the same for both volumes because volumes is a granular list and
+	// its elements inherit the list path.
+	"spec.template.spec.volumes.secret.items": true,
 }
 
 // satisfiedBy reports whether the live object already realizes every field
@@ -314,14 +442,21 @@ var atomicFieldPaths = map[string]bool{
 //
 // The one exception is a field the API server treats as atomic (see
 // atomicFieldPaths): there the subset check is unsafe because an EXTRA live
-// entry changes the field's meaning, so those paths demand exact equality.
-// Service spec.selector is the case that matters — a hand-added selector key
+// entry changes the field's meaning, so those paths demand exact equality. Two
+// cases matter — Service/Deployment spec.selector (a hand-added selector key
 // that matches no pod would otherwise be skipped forever, leaving the Service
-// with zero endpoints (review vllmop-189-nla P1).
+// with zero endpoints, review vllmop-189-nla P1) and the credential projection
+// volumes[].secret.items (a second manager adding an item mode 0777 would
+// otherwise leave the token file world-readable, review vllmop-189-nlb P2).
 //
 // The comparison is deliberately conservative in the safe direction: anything
 // it cannot prove satisfied reads as "apply needed" (an idempotent SSA apply,
 // i.e. the pre-fix behaviour), never as "skip a change that is needed".
+//
+// Marker annotations are not asserted content: applyIfChanged strips them from
+// the desired side (contentWithoutMarkers) before calling this, so the
+// operational desiredHashAnnotation / lastApplyTimeAnnotation markers — which
+// change on every apply — never masquerade as drift here.
 //
 // Note on subtractive renders: "desired ⊆ live" alone cannot see a field an
 // earlier render asserted and the current one no longer does (the stale live

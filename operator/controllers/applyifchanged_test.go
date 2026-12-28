@@ -189,6 +189,48 @@ func TestSatisfiedBy(t *testing.T) {
 			desired: map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "vi"}, "nodeSelector": map[string]any{"disk": "ssd"}}},
 			want:    true,
 		},
+		{
+			name: "atomic credential-projection items identical — satisfied",
+			live: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"volumes": []any{map[string]any{"name": "hf-token", "secret": map[string]any{
+					"secretName": "hf", "defaultMode": int64(256),
+					"items": []any{map[string]any{"key": "token", "path": "token"}},
+				}}},
+			}}}},
+			desired: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"volumes": []any{map[string]any{"name": "hf-token", "secret": map[string]any{
+					"secretName": "hf", "defaultMode": int64(256),
+					"items": []any{map[string]any{"key": "token", "path": "token"}},
+				}}},
+			}}}},
+			want: true,
+		},
+		{
+			name: "atomic credential-projection item gains a mode — apply needed (P2 regression: a second manager adding mode 0777 leaves the credential file world-readable; the subset check cannot see the extra per-item key)",
+			live: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"volumes": []any{map[string]any{"name": "hf-token", "secret": map[string]any{
+					"secretName": "hf", "defaultMode": int64(256),
+					"items": []any{map[string]any{"key": "token", "path": "token", "mode": int64(511)}},
+				}}},
+			}}}},
+			desired: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"volumes": []any{map[string]any{"name": "hf-token", "secret": map[string]any{
+					"secretName": "hf", "defaultMode": int64(256),
+					"items": []any{map[string]any{"key": "token", "path": "token"}},
+				}}},
+			}}}},
+			want: false,
+		},
+		{
+			name: "granular container list still tolerates an extra live key inside an element (subset unchanged — server defaults)",
+			live: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "vllm", "image": "vllm:test", "terminationMessagePath": "/dev/termination-log"}},
+			}}}},
+			desired: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "vllm", "image": "vllm:test"}},
+			}}}},
+			want: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -678,6 +720,236 @@ func TestApplyIfChanged_ServiceSelectorAtomic(t *testing.T) {
 	}
 	if wc.applies != before {
 		t.Errorf("next reconcile issued %d apply(s) against a restored atomic selector; want 0 (skip)", wc.applies-before)
+	}
+}
+
+// TestApplyIfChanged_CredentialProjectionItemsAtomic is the regression for
+// review vllmop-189-nlb P2. Both instance controllers render a Deployment whose
+// HF-token (and optional API-key) volume is a SecretVolumeSource whose Items the
+// builder emits as a complete []KeyToPath{key, path} — no per-item Mode, which
+// the projected file inherits from the volume's DefaultMode (0400). The v1
+// OpenAPI schema marks SecretVolumeSource.Items atomic, and the API server
+// injects no per-item default, so an item's optional Mode is an EXTRA live key
+// the old one-way subset comparison could not see: a second field manager adding
+// mode 0777 left the desired hash, list length, key, path and volume default
+// unchanged, so every reconcile skipped and the credential file stayed
+// world-readable. Atomic items now demand exact equality: the override forces
+// exactly one corrective apply, whose forced SSA restores the rendered items
+// (dropping the override), and the next reconcile skips. Both projections are
+// exercised.
+func TestApplyIfChanged_CredentialProjectionItemsAtomic(t *testing.T) {
+	scheme := fullScheme(t)
+	ctx := context.Background()
+	ownerRef := metav1.OwnerReference{
+		APIVersion: "vllm.aatchison.io/v1alpha1",
+		Kind:       "LongContextInstance",
+		Name:       "vi",
+		UID:        "owner-uid",
+	}
+	hfToken := corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "hf"}, Key: "token"}
+	apiKey := &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "ak"}, Key: "key"}
+	// Render through the real builder WITH an API key so both credential
+	// projections (hf-token and vllm-api-key) are present.
+	build := func() *appsv1.Deployment {
+		return vllm.BuildDeployment("vi", "ns", 1, testEffectiveConfig(), "pvc", hfToken, apiKey, ownerRef)
+	}
+
+	var wc writeCounter
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(wc.funcs()).Build()
+
+	// Seed: the first applyIfChanged creates the Deployment and stamps the hash
+	// plus a fresh last-applied-at marker.
+	dep := build()
+	ac, err := toApplyConfiguration(dep)
+	if err != nil {
+		t.Fatalf("toApplyConfiguration (seed): %v", err)
+	}
+	var live0 appsv1.Deployment
+	if err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
+		t.Fatalf("seed applyIfChanged: %v", err)
+	}
+	if wc.applies != 1 {
+		t.Fatalf("seed issued %d applies, want 1 (create)", wc.applies)
+	}
+	// Sanity: the builder really emits items with key+path and no per-item mode.
+	if m := secretItemModes(build(), vllm.HFTokenVolumeName); len(m) == 0 || m[0] != nil {
+		t.Fatalf("seed render hf-token item modes = %v, want exactly one nil mode", m)
+	}
+
+	// A second field manager adds mode 0777 to BOTH credential projections'
+	// items. The builder emitted only key+path, so this is an extra live key.
+	var live appsv1.Deployment
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &live); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !setSecretItemModes(&live, vllm.HFTokenVolumeName, int32(0o777)) ||
+		!setSecretItemModes(&live, vllm.APIKeyVolumeName, int32(0o777)) {
+		t.Fatalf("could not locate a credential volume to drift")
+	}
+	if err := cl.Update(ctx, &live, client.FieldOwner("kubectl")); err != nil {
+		t.Fatalf("Update (add item mode): %v", err)
+	}
+
+	// Same desired render: the atomic items gate must detect the mismatch and
+	// issue exactly one corrective apply.
+	ac2, err := toApplyConfiguration(build())
+	if err != nil {
+		t.Fatalf("toApplyConfiguration #2: %v", err)
+	}
+	var live1 appsv1.Deployment
+	if err := applyIfChanged(ctx, cl, &live1, dep, ac2); err != nil {
+		t.Fatalf("applyIfChanged #1: %v", err)
+	}
+	if wc.applies != 2 {
+		t.Errorf("after an item mode override was added, applyIfChanged issued %d total applies; want 2 (seed + exactly 1 corrective)", wc.applies)
+	}
+
+	// The corrective apply must have restored the rendered items — no per-item
+	// mode on either projection — so the files go back to the inherited 0400.
+	var afterFix appsv1.Deployment
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &afterFix); err != nil {
+		t.Fatalf("Get after corrective apply: %v", err)
+	}
+	for _, vol := range []string{vllm.HFTokenVolumeName, vllm.APIKeyVolumeName} {
+		for _, m := range secretItemModes(&afterFix, vol) {
+			if m != nil {
+				t.Errorf("volume %q item still has mode %d after corrective apply; want nil (inherited 0400)", vol, *m)
+			}
+		}
+	}
+
+	// The next reconcile skips (0 writes).
+	ac3, err := toApplyConfiguration(build())
+	if err != nil {
+		t.Fatalf("toApplyConfiguration #3: %v", err)
+	}
+	before := wc.applies
+	var live2 appsv1.Deployment
+	if err := applyIfChanged(ctx, cl, &live2, dep, ac3); err != nil {
+		t.Fatalf("applyIfChanged #2: %v", err)
+	}
+	if wc.applies != before {
+		t.Errorf("next reconcile issued %d apply(s) against restored credential items; want 0 (skip)", wc.applies-before)
+	}
+}
+
+// secretItemModes returns the per-item Mode of a named Secret volume (nil for
+// every item when the builder emitted key+path only). It fails the test's
+// assumptions by returning an empty slice when the volume is absent.
+func secretItemModes(dep *appsv1.Deployment, volName string) []*int32 {
+	for i := range dep.Spec.Template.Spec.Volumes {
+		v := &dep.Spec.Template.Spec.Volumes[i]
+		if v.Name == volName && v.Secret != nil {
+			modes := make([]*int32, 0, len(v.Secret.Items))
+			for j := range v.Secret.Items {
+				modes = append(modes, v.Secret.Items[j].Mode)
+			}
+			return modes
+		}
+	}
+	return nil
+}
+
+// setSecretItemModes sets Mode on every item of a named Secret volume, reporting
+// whether the volume was found.
+func setSecretItemModes(dep *appsv1.Deployment, volName string, mode int32) bool {
+	found := false
+	for i := range dep.Spec.Template.Spec.Volumes {
+		v := &dep.Spec.Template.Spec.Volumes[i]
+		if v.Name == volName && v.Secret != nil {
+			found = true
+			for j := range v.Secret.Items {
+				v.Secret.Items[j].Mode = ptr(mode)
+			}
+		}
+	}
+	return found
+}
+
+// TestApplyIfChanged_ResyncSafetyNet is the regression for the bounded safety
+// net (review vllmop-189-nlb fix 2). The subset comparison is one-way: it proves
+// every field this render asserts is present in live, but cannot see every way
+// live can differ, so a false skip could strand drift forever. The resync net
+// forces an apply once applyResyncPeriod has elapsed since the last apply, so
+// any missed drift is corrected within the period while steady-state writes drop
+// from one per reconcile to one per period. This test pins the timing: a fresh
+// marker skips, an overdue marker applies even though the hash matches and the
+// subset comparison passes, and the forced apply re-stamps a fresh marker so the
+// next reconcile skips again.
+func TestApplyIfChanged_ResyncSafetyNet(t *testing.T) {
+	scheme := fullScheme(t)
+	ctx := context.Background()
+	dep := buildTestDeployment("vi", "ns", 1)
+
+	var wc writeCounter
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(wc.funcs()).Build()
+
+	// Seed: creates the Deployment and stamps a fresh last-applied-at marker.
+	ac, err := toApplyConfiguration(dep)
+	if err != nil {
+		t.Fatalf("toApplyConfiguration (seed): %v", err)
+	}
+	var live0 appsv1.Deployment
+	if err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
+		t.Fatalf("seed applyIfChanged: %v", err)
+	}
+	if wc.applies != 1 {
+		t.Fatalf("seed issued %d applies, want 1 (create)", wc.applies)
+	}
+
+	// Steady state with a fresh marker: hash matches, subset passes => skip.
+	freshAC, err := toApplyConfiguration(buildTestDeployment("vi", "ns", 1))
+	if err != nil {
+		t.Fatalf("toApplyConfiguration (fresh): %v", err)
+	}
+	var probeFresh appsv1.Deployment
+	if err := applyIfChanged(ctx, cl, &probeFresh, dep, freshAC); err != nil {
+		t.Fatalf("applyIfChanged (fresh): %v", err)
+	}
+	if wc.applies != 1 {
+		t.Errorf("fresh-marker reconcile issued %d apply(s); want 0 (skip)", wc.applies-1)
+	}
+
+	// Backdate the marker beyond the resync period. The hash and the rendered
+	// content are unchanged, so only the resync net can motivate an apply here.
+	var live appsv1.Deployment
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &live); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	overdue := time.Now().Add(-applyResyncPeriod - time.Minute).UTC().Format(time.RFC3339)
+	if live.Annotations == nil {
+		live.Annotations = map[string]string{}
+	}
+	live.Annotations[lastApplyTimeAnnotation] = overdue
+	if err := cl.Update(ctx, &live); err != nil {
+		t.Fatalf("Update (backdate marker): %v", err)
+	}
+
+	// Overdue marker: the resync net must fire and issue exactly one apply even
+	// though the hash matches and the subset comparison would pass.
+	overdueAC, err := toApplyConfiguration(buildTestDeployment("vi", "ns", 1))
+	if err != nil {
+		t.Fatalf("toApplyConfiguration (overdue): %v", err)
+	}
+	var probeOverdue appsv1.Deployment
+	if err := applyIfChanged(ctx, cl, &probeOverdue, dep, overdueAC); err != nil {
+		t.Fatalf("applyIfChanged (overdue): %v", err)
+	}
+	if wc.applies != 2 {
+		t.Errorf("overdue-marker reconcile issued %d apply(s); want exactly 1 (resync safety net)", wc.applies-1)
+	}
+
+	// The forced apply re-stamped a fresh marker; the next reconcile skips.
+	afterAC, err := toApplyConfiguration(buildTestDeployment("vi", "ns", 1))
+	if err != nil {
+		t.Fatalf("toApplyConfiguration (after): %v", err)
+	}
+	var probeAfter appsv1.Deployment
+	if err := applyIfChanged(ctx, cl, &probeAfter, dep, afterAC); err != nil {
+		t.Fatalf("applyIfChanged (after): %v", err)
+	}
+	if wc.applies != 2 {
+		t.Errorf("post-resync reconcile issued %d apply(s); want 0 (skip, marker refreshed)", wc.applies-2)
 	}
 }
 
