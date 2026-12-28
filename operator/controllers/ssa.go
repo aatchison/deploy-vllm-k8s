@@ -2,6 +2,9 @@ package controllers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"reflect"
@@ -46,10 +49,16 @@ func toApplyConfiguration(obj runtime.Object) (runtime.ApplyConfiguration, error
 	return client.ApplyConfigurationFromUnstructured(&unstructured.Unstructured{Object: u}), nil
 }
 
+// desiredHashAnnotation carries the deterministic hash of the desired content
+// the operator last successfully applied to an object. It lives ON the applied
+// object, so the marker advances atomically with the write it describes: a
+// failed apply never records it, and the next reconcile retries.
+const desiredHashAnnotation = "vllm.aatchison.io/desired-hash"
+
 // applyIfChanged issues the SSA apply of ac only when the live object at the
-// desired object's key does not already satisfy every field of the desired
-// configuration. `live` must be a fresh zero-valued object of the same type
-// as `desired`; it is populated by the comparison read and not used after.
+// desired object's key does not already reflect the desired configuration.
+// `live` must be a fresh zero-valued object of the same type as `desired`; it
+// is populated by the comparison read and not used after.
 //
 // Why (item 250 / the Kyverno report-churn investigation): both instance
 // controllers re-apply the Deployment and the Service on every reconcile.
@@ -64,6 +73,25 @@ func toApplyConfiguration(obj runtime.Object) (runtime.ApplyConfiguration, error
 // desired state takes steady-state reconciles to zero writes while keeping
 // drift correction: any difference in an operator-rendered field fails the
 // comparison and the apply is re-issued.
+//
+// Two gates decide the skip, and BOTH must pass:
+//
+//  1. Content hash. applyIfChanged stamps desiredHashAnnotation onto the
+//     apply payload with the SHA-256 of this render's desired content
+//     (computed WITHOUT the annotation, so the value is a fixed point across
+//     reconciles). The skip requires the live object to carry that same hash.
+//     This is what catches SUBTRACTIVE renders — a field an earlier render
+//     asserted and this one no longer does (e.g. memoryRequest/memoryLimit
+//     overrides cleared to "", a probe removed from a preset) — which the
+//     subset comparison alone cannot see, because it only walks desired keys.
+//     Because the marker travels with the object, a failed apply leaves the
+//     old hash in place and the next reconcile re-applies; objects created
+//     before this gate existed carry no annotation, so the first reconcile
+//     after a rollout issues one apply that stamps it, then settles.
+//  2. Subset comparison (satisfiedBy). Catches DRIFT — the live object
+//     changed out-of-band while the hash stayed current — and any additive or
+//     modified render the hash gate alone would also catch, kept for the
+//     fields the hash cannot localize.
 //
 // The comparison reads through the same informer cache the rest of the
 // reconcile uses. Cache staleness can only ever cause a spurious "apply
@@ -83,6 +111,16 @@ func applyIfChanged(ctx context.Context, c client.Client, live, desired client.O
 	if !ok {
 		return apply()
 	}
+	// Stamp the fixed-point content hash onto the payload (the map is owned
+	// by this freshly built apply configuration; mutating it here is the only
+	// way the annotation rides the SSA write).
+	hash, err := desiredContentHash(desiredU)
+	if err != nil {
+		// Cannot fingerprint this render — do not guess. Pre-fix behaviour.
+		return apply()
+	}
+	stampDesiredHash(desiredU, hash)
+
 	key := client.ObjectKeyFromObject(desired)
 	if err := c.Get(ctx, key, live); err != nil {
 		if !apierrors.IsNotFound(err) {
@@ -102,12 +140,106 @@ func applyIfChanged(ctx context.Context, c client.Client, live, desired client.O
 			"key", key, "error", err.Error())
 		return apply()
 	}
+	// Gate 1: the live object must have been last applied with exactly this
+	// desired content. A missing or stale annotation means the render changed
+	// (possibly subtractively) or the object predates the annotation.
+	if liveHash, ok := desiredHashOf(liveU); !ok || liveHash != hash {
+		return apply()
+	}
+	// Gate 2: the live object must still realize every asserted field
+	// (drift correction).
 	if satisfiedBy(liveU, desiredU) {
 		log.FromContext(ctx).V(1).Info("ssa apply skipped, live object already satisfies desired state",
 			"key", key)
 		return nil
 	}
 	return apply()
+}
+
+// desiredContentHash returns the SHA-256 (hex) of the canonical JSON of the
+// desired content, EXCLUDING desiredHashAnnotation so the stamped value is a
+// fixed point: hashing the content of the previous render (annotation
+// included) would never match the content of the next one. encoding/json
+// sorts map keys at every level, so the byte string — and therefore the hash
+// — is deterministic for identical content.
+func desiredContentHash(u map[string]any) (string, error) {
+	b, err := json.Marshal(contentWithoutDesiredHash(u))
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// contentWithoutDesiredHash returns u with metadata.annotations minus
+// desiredHashAnnotation, copying only the maps it modifies so the caller's
+// object is never mutated. All other nesting is shared (read-only) — the
+// annotation chain is the only part applyIfChanged ever rewrites.
+func contentWithoutDesiredHash(u map[string]any) map[string]any {
+	clone := make(map[string]any, len(u))
+	for k, v := range u {
+		clone[k] = v
+	}
+	meta, ok := clone["metadata"].(map[string]any)
+	if !ok {
+		return clone
+	}
+	metaClone := make(map[string]any, len(meta))
+	for k, v := range meta {
+		metaClone[k] = v
+	}
+	if ann, ok := metaClone["annotations"].(map[string]any); ok {
+		if _, present := ann[desiredHashAnnotation]; present {
+			annClone := make(map[string]any, len(ann))
+			for k, v := range ann {
+				if k == desiredHashAnnotation {
+					continue
+				}
+				annClone[k] = v
+			}
+			if len(annClone) == 0 {
+				// The annotation was the only entry: drop the key entirely so
+				// the digest matches the pre-stamp content (fixed point).
+				delete(metaClone, "annotations")
+			} else {
+				metaClone["annotations"] = annClone
+			}
+		}
+	}
+	clone["metadata"] = metaClone
+	return clone
+}
+
+// stampDesiredHash sets metadata.annotations[desiredHashAnnotation] = hash on
+// u, creating the maps as needed. u is the apply configuration's own content
+// map, so the annotation rides the SSA write.
+func stampDesiredHash(u map[string]any, hash string) {
+	meta, ok := u["metadata"].(map[string]any)
+	if !ok {
+		meta = make(map[string]any)
+		u["metadata"] = meta
+	}
+	ann, ok := meta["annotations"].(map[string]any)
+	if !ok {
+		ann = make(map[string]any)
+		meta["annotations"] = ann
+	}
+	ann[desiredHashAnnotation] = hash
+}
+
+// desiredHashOf reads metadata.annotations[desiredHashAnnotation]; the bool
+// is false when the object carries no annotation (e.g. it predates the gate).
+func desiredHashOf(u map[string]any) (string, bool) {
+	meta, ok := u["metadata"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+	ann, ok := meta["annotations"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+	v, ok := ann[desiredHashAnnotation].(string)
+	return v, ok
 }
 
 // unstructuredContent recovers the unstructured map wrapped by
@@ -154,15 +286,14 @@ func unstructuredContent(ac runtime.ApplyConfiguration) (map[string]any, bool) {
 // it cannot prove satisfied reads as "apply needed" (an idempotent SSA apply,
 // i.e. the pre-fix behaviour), never as "skip a change that is needed".
 //
-// Known limitation: proving "desired ⊆ live" is not the same as proving SSA
-// set-equality. A subtractive builder change — a field an earlier render set
-// and the current render no longer sets — is not detected here (the stale live
-// value satisfies the now-absent desired field). Every conditional field in the
-// current builders lives inside a list (api-key volume/command, lmcache
-// sidecar/volume, mamba and LoRA flags in args, env passthrough, service ports),
-// and a list whose length shrinks is caught by the length check, so the practical
-// exposure is limited to a top-level scalar a future builder stops setting; the
-// next detected diff re-issues a full SSA apply that reconciles ownership.
+// Note on subtractive renders: "desired ⊆ live" alone cannot see a field an
+// earlier render asserted and the current one no longer does (the stale live
+// value simply is not walked). That case is covered one layer up:
+// applyIfChanged gates the skip on the desiredHashAnnotation as well, and any
+// content change — a cleared memoryRequest/memoryLimit override, a probe
+// removed from a preset, a builder that stops rendering a field — changes the
+// hash, forcing exactly one corrective apply. satisfiedBy only has to prove
+// the positive case: every field this render asserts is present in live.
 func satisfiedBy(live, desired map[string]any) bool {
 	return satisfiedMap(live, desired)
 }

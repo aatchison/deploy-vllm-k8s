@@ -197,7 +197,14 @@ func testEffectiveConfig() vllm.EffectiveConfig {
 }
 
 func buildTestDeployment(name, namespace string, replicas int32) *appsv1.Deployment {
-	return vllm.BuildDeployment(name, namespace, replicas, testEffectiveConfig(), "pvc",
+	return buildDeploymentWith(testEffectiveConfig(), name, namespace, replicas)
+}
+
+// buildDeploymentWith renders via the real builder with a caller-chosen
+// EffectiveConfig, so tests can model config edits (cleared overrides, removed
+// probes) as successive renders of the same object.
+func buildDeploymentWith(e vllm.EffectiveConfig, name, namespace string, replicas int32) *appsv1.Deployment {
+	return vllm.BuildDeployment(name, namespace, replicas, e, "pvc",
 		corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "hf"}, Key: "token"},
 		nil,
 		metav1.OwnerReference{APIVersion: "vllm.aatchison.io/v1alpha1", Kind: "LongContextInstance", Name: name, UID: "owner-uid"},
@@ -221,16 +228,16 @@ func TestApplyIfChanged_SkipsWhenLiveSatisfies(t *testing.T) {
 	var wc writeCounter
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(wc.funcs()).Build()
 
-	// Seed: the first apply creates the object. Note the fake client refills
-	// the apply configuration from the stored object after Apply (stale
-	// resourceVersion and all), so the comparison below must use a freshly
-	// rebuilt configuration — exactly what a real reconcile does.
-	if err := cl.Apply(ctx, ac, fieldOwner, client.ForceOwnership); err != nil {
-		t.Fatalf("seed Apply: %v", err)
+	// Seed through applyIfChanged itself, so the create stamps the annotation
+	// exactly like the first reconcile after a rollout. (The fake client
+	// refills the apply configuration after Apply, so the comparison below
+	// rebuilds it fresh — also like a real reconcile.)
+	var live0 appsv1.Deployment
+	if err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
+		t.Fatalf("seed applyIfChanged: %v", err)
 	}
-	seeded := wc.applies
-	if seeded != 1 {
-		t.Fatalf("seed Apply issued %d applies, want 1", seeded)
+	if wc.applies != 1 {
+		t.Fatalf("seed applyIfChanged issued %d applies, want 1 (create)", wc.applies)
 	}
 	ac, err = toApplyConfiguration(buildTestDeployment("vi", "ns", 1))
 	if err != nil {
@@ -242,8 +249,8 @@ func TestApplyIfChanged_SkipsWhenLiveSatisfies(t *testing.T) {
 	if err := applyIfChanged(ctx, cl, &live, dep, ac); err != nil {
 		t.Fatalf("applyIfChanged: %v", err)
 	}
-	if wc.applies != seeded {
-		t.Errorf("applyIfChanged issued %d apply call(s) against an already-satisfied live object; want 0 (skip)", wc.applies-seeded)
+	if wc.applies != 1 {
+		t.Errorf("applyIfChanged issued %d apply call(s) against an already-satisfied live object; want the seed create only (1)", wc.applies)
 	}
 }
 
@@ -264,8 +271,10 @@ func TestApplyIfChanged_RobustToServerDefaults(t *testing.T) {
 
 	var wc writeCounter
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(wc.funcs()).Build()
-	if err := cl.Apply(ctx, ac, fieldOwner, client.ForceOwnership); err != nil {
-		t.Fatalf("seed Apply: %v", err)
+	// Seed through applyIfChanged so the create stamps the annotation.
+	var live0 appsv1.Deployment
+	if err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
+		t.Fatalf("seed applyIfChanged: %v", err)
 	}
 
 	// Inject API-server-style defaults into the stored object, the way a real
@@ -316,8 +325,11 @@ func TestApplyIfChanged_AppliesWhenDrifted(t *testing.T) {
 
 	var wc writeCounter
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(wc.funcs()).Build()
-	if err := cl.Apply(ctx, ac, fieldOwner, client.ForceOwnership); err != nil {
-		t.Fatalf("seed Apply: %v", err)
+	// Seed through applyIfChanged so the create stamps the annotation; the
+	// drift below must then be caught by the subset gate, not the hash gate.
+	var live0 appsv1.Deployment
+	if err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
+		t.Fatalf("seed applyIfChanged: %v", err)
 	}
 
 	// Drift: change a rendered field (the container image) out-of-band.
@@ -382,6 +394,181 @@ func TestApplyIfChanged_AppliesWhenMissing(t *testing.T) {
 	var got appsv1.Deployment
 	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &got); err != nil {
 		t.Fatalf("Get after create: %v", err)
+	}
+}
+
+// TestDesiredContentHash pins the fixed-point and sensitivity properties of
+// the annotation that catches subtractive renders.
+func TestDesiredContentHash(t *testing.T) {
+	u := map[string]any{
+		"metadata": map[string]any{"name": "x", "namespace": "ns"},
+		"spec":     map[string]any{"replicas": int64(1)},
+	}
+	h1, err := desiredContentHash(u)
+	if err != nil {
+		t.Fatalf("desiredContentHash: %v", err)
+	}
+	if h1 == "" {
+		t.Fatal("empty hash")
+	}
+
+	// Deterministic: identical content hashes identically.
+	h2, err := desiredContentHash(u)
+	if err != nil {
+		t.Fatalf("desiredContentHash: %v", err)
+	}
+	if h1 != h2 {
+		t.Errorf("hash not deterministic: %s != %s", h1, h2)
+	}
+
+	// Fixed point: hashing content that already carries the stamped annotation
+	// yields the same hash (the annotation is excluded from the digest).
+	stampDesiredHash(u, h1)
+	h3, err := desiredContentHash(u)
+	if err != nil {
+		t.Fatalf("desiredContentHash after stamp: %v", err)
+	}
+	if h3 != h1 {
+		t.Errorf("hash not a fixed point after stamping: %s != %s", h3, h1)
+	}
+	got, ok := desiredHashOf(u)
+	if !ok || got != h1 {
+		t.Errorf("desiredHashOf = %q, %v; want %q, true", got, ok, h1)
+	}
+
+	// Sensitive: any content change changes the hash — including a SUBTRACTIVE
+	// one (a key the render no longer asserts).
+	if spec, ok := u["spec"].(map[string]any); ok {
+		delete(spec, "replicas")
+	}
+	h4, err := desiredContentHash(u)
+	if err != nil {
+		t.Fatalf("desiredContentHash after removal: %v", err)
+	}
+	if h4 == h1 {
+		t.Error("subtractive content change did not change the hash")
+	}
+
+	// Missing annotation reads as absent, never as a match.
+	if _, ok := desiredHashOf(map[string]any{"metadata": map[string]any{"name": "y"}}); ok {
+		t.Error("desiredHashOf reported an annotation on an object without one")
+	}
+}
+
+// TestApplyIfChanged_AppliesWhenDesiredContentShrinks is the regression for
+// the subtractive-render gap: when a config edit makes the builder OMIT fields
+// it previously rendered — e.g. the memoryRequest/memoryLimit overrides are
+// cleared to "" — the subset comparison alone still passes (desired no longer
+// mentions the stale fields, and no list changes length), so the skip would
+// strand the old settings forever. The desiredHashAnnotation gate catches it:
+// the render's content hash changed, the live annotation is stale, and exactly
+// one corrective apply is re-issued. (The fake client approximates SSA with a
+// strategic merge patch and does not model field REMOVAL on the real server;
+// the operator-side contract under test is that the apply is re-issued.)
+func TestApplyIfChanged_AppliesWhenDesiredContentShrinks(t *testing.T) {
+	scheme := fullScheme(t)
+	ctx := context.Background()
+
+	// Render 1: memory request/limit set.
+	e1 := testEffectiveConfig()
+	e1.MemoryRequest = "64Gi"
+	e1.MemoryLimit = "64Gi"
+	dep1 := buildDeploymentWith(e1, "vi", "ns", 1)
+	ac1, err := toApplyConfiguration(dep1)
+	if err != nil {
+		t.Fatalf("toApplyConfiguration: %v", err)
+	}
+
+	var wc writeCounter
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(wc.funcs()).Build()
+	// Seed through applyIfChanged so the create stamps render 1's hash; the
+	// subtractive render below must then be caught by the hash gate (the
+	// subset gate alone would pass, which is the gap being regressed).
+	var live0 appsv1.Deployment
+	if err := applyIfChanged(ctx, cl, &live0, dep1, ac1); err != nil {
+		t.Fatalf("seed applyIfChanged: %v", err)
+	}
+	if wc.applies != 1 {
+		t.Fatalf("seed applyIfChanged issued %d applies, want 1 (create)", wc.applies)
+	}
+
+	// Render 2: both overrides cleared — the builder omits the memory keys.
+	e2 := testEffectiveConfig()
+	dep2 := buildDeploymentWith(e2, "vi", "ns", 1)
+	ac2, err := toApplyConfiguration(dep2)
+	if err != nil {
+		t.Fatalf("toApplyConfiguration: %v", err)
+	}
+
+	before := wc.applies
+	var probe appsv1.Deployment
+	if err := applyIfChanged(ctx, cl, &probe, dep2, ac2); err != nil {
+		t.Fatalf("applyIfChanged: %v", err)
+	}
+	if wc.applies != before+1 {
+		t.Errorf("applyIfChanged issued %d apply call(s) for a subtractive render (memory cleared); want exactly 1 corrective apply", wc.applies-before)
+	}
+
+	// The corrective apply stamped the new content hash; a reconcile with the
+	// same (shrunk) content now skips.
+	ac3, err := toApplyConfiguration(buildDeploymentWith(e2, "vi", "ns", 1))
+	if err != nil {
+		t.Fatalf("toApplyConfiguration: %v", err)
+	}
+	before2 := wc.applies
+	var probe2 appsv1.Deployment
+	if err := applyIfChanged(ctx, cl, &probe2, dep2, ac3); err != nil {
+		t.Fatalf("applyIfChanged: %v", err)
+	}
+	if wc.applies != before2 {
+		t.Errorf("applyIfChanged issued %d apply call(s) after the subtractive render was applied; want 0 (skip)", wc.applies-before2)
+	}
+}
+
+// TestApplyIfChanged_AppliesWhenProbeRemoved mirrors the memory regression for
+// a probe removed through a preset edit: the startupProbe key disappears from
+// the render, the subset comparison would skip, and the hash gate must not.
+func TestApplyIfChanged_AppliesWhenProbeRemoved(t *testing.T) {
+	scheme := fullScheme(t)
+	ctx := context.Background()
+
+	// Render 1: startup probe configured.
+	e1 := testEffectiveConfig()
+	e1.StartupProbe = &vllmv1alpha1.ProbeConfig{InitialDelaySeconds: 30, PeriodSeconds: 10, FailureThreshold: 3}
+	dep1 := buildDeploymentWith(e1, "vi", "ns", 1)
+	ac1, err := toApplyConfiguration(dep1)
+	if err != nil {
+		t.Fatalf("toApplyConfiguration: %v", err)
+	}
+
+	var wc writeCounter
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(wc.funcs()).Build()
+	// Seed through applyIfChanged so the create stamps render 1's hash; the
+	// subtractive render below must then be caught by the hash gate (the
+	// subset gate alone would pass, which is the gap being regressed).
+	var live0 appsv1.Deployment
+	if err := applyIfChanged(ctx, cl, &live0, dep1, ac1); err != nil {
+		t.Fatalf("seed applyIfChanged: %v", err)
+	}
+	if wc.applies != 1 {
+		t.Fatalf("seed applyIfChanged issued %d applies, want 1 (create)", wc.applies)
+	}
+
+	// Render 2: probe removed (nil StartupProbe renders no startupProbe key).
+	e2 := testEffectiveConfig()
+	dep2 := buildDeploymentWith(e2, "vi", "ns", 1)
+	ac2, err := toApplyConfiguration(dep2)
+	if err != nil {
+		t.Fatalf("toApplyConfiguration: %v", err)
+	}
+
+	before := wc.applies
+	var probe appsv1.Deployment
+	if err := applyIfChanged(ctx, cl, &probe, dep2, ac2); err != nil {
+		t.Fatalf("applyIfChanged: %v", err)
+	}
+	if wc.applies != before+1 {
+		t.Errorf("applyIfChanged issued %d apply call(s) for a subtractive render (probe removed); want exactly 1 corrective apply", wc.applies-before)
 	}
 }
 
