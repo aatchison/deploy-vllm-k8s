@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -184,7 +185,8 @@ func (r *VLLMInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		_, perr := r.patchStatus(ctx, &instance, orig, ctrl.Result{})
 		return ctrl.Result{}, errors.Join(fmt.Errorf("encode deployment apply: %w", err), perr)
 	}
-	if err := r.Apply(ctx, depAC, fieldOwner, client.ForceOwnership); err != nil {
+	var liveDep appsv1.Deployment
+	if err := applyIfChanged(ctx, r.Client, &liveDep, dep, depAC); err != nil {
 		if setVLLMCondition(&instance, vllmv1alpha1.ConditionReady, metav1.ConditionFalse,
 			vllmv1alpha1.ReasonApplyFailed, fmt.Sprintf("apply Deployment: %v", err)) {
 			r.eventf(&instance, corev1.EventTypeWarning, vllmv1alpha1.ReasonApplyFailed,
@@ -202,7 +204,8 @@ func (r *VLLMInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		_, perr := r.patchStatus(ctx, &instance, orig, ctrl.Result{})
 		return ctrl.Result{}, errors.Join(fmt.Errorf("encode service apply: %w", err), perr)
 	}
-	if err := r.Apply(ctx, svcAC, fieldOwner, client.ForceOwnership); err != nil {
+	var liveSvc corev1.Service
+	if err := applyIfChanged(ctx, r.Client, &liveSvc, svc, svcAC); err != nil {
 		if setVLLMCondition(&instance, vllmv1alpha1.ConditionReady, metav1.ConditionFalse,
 			vllmv1alpha1.ReasonApplyFailed, fmt.Sprintf("apply Service: %v", err)) {
 			r.eventf(&instance, corev1.EventTypeWarning, vllmv1alpha1.ReasonApplyFailed,
@@ -325,7 +328,17 @@ func (r *VLLMInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 // avoids the stale-resourceVersion conflict that PUT triggers when another
 // reconcile fires from an Owns() watch in parallel. On Conflict we surface the
 // error so the workqueue applies exponential backoff rather than hot-looping.
+//
+// Steady-state reconciles stage exactly the status values they read back, so
+// the merge patch would be empty — but controller-runtime v0.24 still sends
+// the request, and every request passes through admission (item 250: these
+// no-op status writes were a large share of the cluster's report churn).
+// apimeta.SetStatusCondition preserves LastTransitionTime on no-ops, so a
+// deep-equal status is precisely an empty patch: skip the API call.
 func (r *VLLMInstanceReconciler) patchStatus(ctx context.Context, instance, orig *vllmv1alpha1.VLLMInstance, res ctrl.Result) (ctrl.Result, error) {
+	if reflect.DeepEqual(orig.Status, instance.Status) {
+		return res, nil
+	}
 	if err := r.Status().Patch(ctx, instance, client.MergeFrom(orig)); err != nil {
 		// Conflicts surface as a normal error so controller-runtime's workqueue
 		// can apply exponential backoff. Returning Result{Requeue: true}, nil
