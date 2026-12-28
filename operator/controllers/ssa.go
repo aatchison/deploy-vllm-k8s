@@ -97,7 +97,8 @@ const applyResyncPeriod = 10 * time.Minute
 // drift correction: any difference in an operator-rendered field fails the
 // comparison and the apply is re-issued.
 //
-// Two gates decide the skip, and BOTH must pass:
+// Three gates decide the outcome. A skip requires the hash to match AND the
+// subset comparison to pass; the resync gate can force an apply regardless:
 //
 //  1. Content hash. applyIfChanged stamps desiredHashAnnotation onto the
 //     apply payload with the SHA-256 of this render's desired content
@@ -126,13 +127,24 @@ const applyResyncPeriod = 10 * time.Minute
 // read or converted, the apply is issued unconditionally — the pre-fix
 // behaviour is preserved for every case the comparison cannot prove safe to
 // skip.
-func applyIfChanged(ctx context.Context, c client.Client, live, desired client.Object, ac runtime.ApplyConfiguration) error {
+//
+// The returned time.Time is the next resync deadline for this object: when the
+// skip gates pass, the marker's last-apply time plus applyResyncPeriod; when an
+// apply was issued (or could not be compared), the apply time plus the period.
+// Callers schedule the object's next reconcile by the EARLIEST child deadline so
+// the resync net fires even when nothing else wakes the controller — a Ready
+// workload with no other scheduled requeue would otherwise keep drift past the
+// period (review vllmop-189-nlc P2). A zero time means "no deadline"; combine
+// with nextResyncIn to pick the earliest across children.
+func applyIfChanged(ctx context.Context, c client.Client, live, desired client.Object, ac runtime.ApplyConfiguration) (time.Time, error) {
+	stampTime := time.Now()
 	apply := func() error {
 		return c.Apply(ctx, ac, fieldOwner, client.ForceOwnership)
 	}
 	desiredU, ok := unstructuredContent(ac)
 	if !ok {
-		return apply()
+		err := apply()
+		return stampTime.Add(applyResyncPeriod), err
 	}
 	// Stamp the fixed-point content hash and the last-apply timestamp onto the
 	// payload (the map is owned by this freshly built apply configuration;
@@ -143,10 +155,11 @@ func applyIfChanged(ctx context.Context, c client.Client, live, desired client.O
 	hash, err := desiredContentHash(desiredU)
 	if err != nil {
 		// Cannot fingerprint this render — do not guess. Pre-fix behaviour.
-		return apply()
+		err = apply()
+		return stampTime.Add(applyResyncPeriod), err
 	}
 	stampDesiredHash(desiredU, hash)
-	stampLastApplyTime(desiredU, time.Now())
+	stampLastApplyTime(desiredU, stampTime)
 
 	key := client.ObjectKeyFromObject(desired)
 	if err := c.Get(ctx, key, live); err != nil {
@@ -154,7 +167,8 @@ func applyIfChanged(ctx context.Context, c client.Client, live, desired client.O
 			log.FromContext(ctx).V(1).Info("applyIfChanged: live read failed, applying unconditionally",
 				"key", key, "error", err.Error())
 		}
-		return apply()
+		err := apply()
+		return stampTime.Add(applyResyncPeriod), err
 	}
 	// Typed Gets come back with TypeMeta cleared, while the apply
 	// configuration carries apiVersion/kind (the builders stamp them).
@@ -165,13 +179,15 @@ func applyIfChanged(ctx context.Context, c client.Client, live, desired client.O
 	if err != nil {
 		log.FromContext(ctx).V(1).Info("applyIfChanged: live conversion failed, applying unconditionally",
 			"key", key, "error", err.Error())
-		return apply()
+		err = apply()
+		return stampTime.Add(applyResyncPeriod), err
 	}
 	// Gate 1: the live object must have been last applied with exactly this
 	// desired content. A missing or stale annotation means the render changed
 	// (possibly subtractively) or the object predates the annotation.
 	if liveHash, ok := desiredHashOf(liveU); !ok || liveHash != hash {
-		return apply()
+		err := apply()
+		return stampTime.Add(applyResyncPeriod), err
 	}
 	// Gate 2: the resync safety net. Even with a matching hash and a subset
 	// comparison that passes, force an apply once applyResyncPeriod has elapsed
@@ -183,7 +199,8 @@ func applyIfChanged(ctx context.Context, c client.Client, live, desired client.O
 	if resyncOverdue(liveU) {
 		log.FromContext(ctx).V(1).Info("ssa apply re-issued: last apply older than resync period",
 			"key", key, "resyncPeriod", applyResyncPeriod.String())
-		return apply()
+		err := apply()
+		return stampTime.Add(applyResyncPeriod), err
 	}
 	// Gate 3: the live object must still realize every asserted field
 	// (drift correction). The marker annotations are stripped from the desired
@@ -195,9 +212,58 @@ func applyIfChanged(ctx context.Context, c client.Client, live, desired client.O
 	if satisfiedBy(liveU, contentWithoutMarkers(desiredU)) {
 		log.FromContext(ctx).V(1).Info("ssa apply skipped, live object already satisfies desired state",
 			"key", key)
-		return nil
+		// Skip: the next resync deadline is the live marker's last-apply time
+		// plus the period, so a Ready workload requeues exactly when the net
+		// would fire rather than waiting for some other event to trigger it.
+		// A marker that is in the future or unparseable is treated as overdue by
+		// resyncOverdue (Gate 2), so it never lands here; fall back to the period
+		// if the read is somehow missing a marker.
+		return skipResyncDeadline(liveU), nil
 	}
-	return apply()
+	err = apply()
+	return stampTime.Add(applyResyncPeriod), err
+}
+
+// skipResyncDeadline returns the next resync deadline for a live object whose
+// skip gates passed: its last-apply marker time plus applyResyncPeriod. When the
+// marker is missing or unparseable the period is used as a safe lower bound (the
+// skip path only runs after Gate 2, which treats such a marker as overdue, so
+// this is defensive).
+func skipResyncDeadline(liveU map[string]any) time.Time {
+	if ts, ok := lastApplyTimeOf(liveU); ok {
+		return ts.Add(applyResyncPeriod)
+	}
+	return time.Now().Add(applyResyncPeriod)
+}
+
+// nextResyncIn returns how long until the earliest of the given resync
+// deadlines, for scheduling a reconcile's RequeueAfter. It is clamped to
+// [0, applyResyncPeriod]: a deadline in the past yields 0 (requeue promptly),
+// and a deadline beyond the period (or no deadline at all — a zero time) yields
+// the full period, so a stray future marker can never push the safety net out
+// further than one period. When no child carries a deadline the full period is
+// returned, so a Ready workload still wakes to re-check its own resync.
+func nextResyncIn(now time.Time, deadlines ...time.Time) time.Duration {
+	earliest := time.Time{}
+	for _, d := range deadlines {
+		if d.IsZero() {
+			continue
+		}
+		if earliest.IsZero() || d.Before(earliest) {
+			earliest = d
+		}
+	}
+	if earliest.IsZero() {
+		return applyResyncPeriod
+	}
+	d := earliest.Sub(now)
+	if d < 0 {
+		return 0
+	}
+	if d > applyResyncPeriod {
+		return applyResyncPeriod
+	}
+	return d
 }
 
 // desiredContentHash returns the SHA-256 (hex) of the canonical JSON of the
@@ -332,16 +398,22 @@ func lastApplyTimeOf(u map[string]any) (time.Time, bool) {
 }
 
 // resyncOverdue reports whether the resync safety net must fire: the live
-// object's last apply is older than applyResyncPeriod, or was never recorded
-// (an object that predates the marker). Either way an apply is issued so the
-// marker is (re-)established and any drift the subset comparison missed is
-// corrected within the period.
+// object's last apply is at or older than applyResyncPeriod ago, or was never
+// recorded (an object that predates the marker). Either way an apply is issued
+// so the marker is (re-)established and any drift the subset comparison missed
+// is corrected within the period. A marker in the FUTURE (age < 0) or one that
+// does not parse is also treated as overdue: a future timestamp can only come
+// from clock skew or a hand-edit, and letting it stand would push the next resync
+// deadline out by the skew (review vllmop-189-nlc P2), so re-apply and re-stamp
+// now. Equality (age == period) counts as overdue too, matching the >= that the
+// skip's deadline arithmetic uses.
 func resyncOverdue(liveU map[string]any) bool {
 	ts, ok := lastApplyTimeOf(liveU)
 	if !ok {
 		return true
 	}
-	return time.Since(ts) > applyResyncPeriod
+	age := time.Since(ts)
+	return age < 0 || age >= applyResyncPeriod
 }
 
 // unstructuredContent recovers the unstructured map wrapped by

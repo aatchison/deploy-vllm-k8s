@@ -7,6 +7,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -299,7 +300,7 @@ func TestApplyIfChanged_SkipsWhenLiveSatisfies(t *testing.T) {
 	// refills the apply configuration after Apply, so the comparison below
 	// rebuilds it fresh — also like a real reconcile.)
 	var live0 appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
 		t.Fatalf("seed applyIfChanged: %v", err)
 	}
 	if wc.applies != 1 {
@@ -312,7 +313,7 @@ func TestApplyIfChanged_SkipsWhenLiveSatisfies(t *testing.T) {
 
 	// The second applyIfChanged against the identical desired state must skip.
 	var live appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &live, dep, ac); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &live, dep, ac); err != nil {
 		t.Fatalf("applyIfChanged: %v", err)
 	}
 	if wc.applies != 1 {
@@ -339,7 +340,7 @@ func TestApplyIfChanged_RobustToServerDefaults(t *testing.T) {
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(wc.funcs()).Build()
 	// Seed through applyIfChanged so the create stamps the annotation.
 	var live0 appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
 		t.Fatalf("seed applyIfChanged: %v", err)
 	}
 
@@ -369,7 +370,7 @@ func TestApplyIfChanged_RobustToServerDefaults(t *testing.T) {
 	}
 	seeded := wc.applies
 	var probe appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &probe, freshDep, freshAC); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &probe, freshDep, freshAC); err != nil {
 		t.Fatalf("applyIfChanged: %v", err)
 	}
 	if wc.applies != seeded {
@@ -394,7 +395,7 @@ func TestApplyIfChanged_AppliesWhenDrifted(t *testing.T) {
 	// Seed through applyIfChanged so the create stamps the annotation; the
 	// drift below must then be caught by the subset gate, not the hash gate.
 	var live0 appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
 		t.Fatalf("seed applyIfChanged: %v", err)
 	}
 
@@ -418,7 +419,7 @@ func TestApplyIfChanged_AppliesWhenDrifted(t *testing.T) {
 
 	before := wc.applies
 	var probe appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &probe, freshDep, freshAC); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &probe, freshDep, freshAC); err != nil {
 		t.Fatalf("applyIfChanged: %v", err)
 	}
 	if wc.applies == before {
@@ -451,7 +452,7 @@ func TestApplyIfChanged_AppliesWhenMissing(t *testing.T) {
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(wc.funcs()).Build()
 
 	var probe appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &probe, dep, ac); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &probe, dep, ac); err != nil {
 		t.Fatalf("applyIfChanged: %v", err)
 	}
 	if wc.applies != 1 {
@@ -551,7 +552,7 @@ func TestApplyIfChanged_AppliesWhenDesiredContentShrinks(t *testing.T) {
 	// subtractive render below must then be caught by the hash gate (the
 	// subset gate alone would pass, which is the gap being regressed).
 	var live0 appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &live0, dep1, ac1); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &live0, dep1, ac1); err != nil {
 		t.Fatalf("seed applyIfChanged: %v", err)
 	}
 	if wc.applies != 1 {
@@ -568,7 +569,7 @@ func TestApplyIfChanged_AppliesWhenDesiredContentShrinks(t *testing.T) {
 
 	before := wc.applies
 	var probe appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &probe, dep2, ac2); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &probe, dep2, ac2); err != nil {
 		t.Fatalf("applyIfChanged: %v", err)
 	}
 	if wc.applies != before+1 {
@@ -583,7 +584,7 @@ func TestApplyIfChanged_AppliesWhenDesiredContentShrinks(t *testing.T) {
 	}
 	before2 := wc.applies
 	var probe2 appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &probe2, dep2, ac3); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &probe2, dep2, ac3); err != nil {
 		t.Fatalf("applyIfChanged: %v", err)
 	}
 	if wc.applies != before2 {
@@ -613,7 +614,7 @@ func TestApplyIfChanged_AppliesWhenProbeRemoved(t *testing.T) {
 	// subtractive render below must then be caught by the hash gate (the
 	// subset gate alone would pass, which is the gap being regressed).
 	var live0 appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &live0, dep1, ac1); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &live0, dep1, ac1); err != nil {
 		t.Fatalf("seed applyIfChanged: %v", err)
 	}
 	if wc.applies != 1 {
@@ -630,7 +631,7 @@ func TestApplyIfChanged_AppliesWhenProbeRemoved(t *testing.T) {
 
 	before := wc.applies
 	var probe appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &probe, dep2, ac2); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &probe, dep2, ac2); err != nil {
 		t.Fatalf("applyIfChanged: %v", err)
 	}
 	if wc.applies != before+1 {
@@ -669,7 +670,7 @@ func TestApplyIfChanged_ServiceSelectorAtomic(t *testing.T) {
 		t.Fatalf("toApplyConfiguration (seed): %v", err)
 	}
 	var live0 corev1.Service
-	if err := applyIfChanged(ctx, cl, &live0, svc, ac); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &live0, svc, ac); err != nil {
 		t.Fatalf("seed applyIfChanged: %v", err)
 	}
 	if wc.applies != 1 {
@@ -694,7 +695,7 @@ func TestApplyIfChanged_ServiceSelectorAtomic(t *testing.T) {
 		t.Fatalf("toApplyConfiguration #2: %v", err)
 	}
 	var live1 corev1.Service
-	if err := applyIfChanged(ctx, cl, &live1, svc, ac2); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &live1, svc, ac2); err != nil {
 		t.Fatalf("applyIfChanged #1: %v", err)
 	}
 	if wc.applies != 2 {
@@ -715,7 +716,7 @@ func TestApplyIfChanged_ServiceSelectorAtomic(t *testing.T) {
 	}
 	before := wc.applies
 	var live2 corev1.Service
-	if err := applyIfChanged(ctx, cl, &live2, svc, ac3); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &live2, svc, ac3); err != nil {
 		t.Fatalf("applyIfChanged #2: %v", err)
 	}
 	if wc.applies != before {
@@ -765,7 +766,7 @@ func TestApplyIfChanged_CredentialProjectionItemsAtomic(t *testing.T) {
 		t.Fatalf("toApplyConfiguration (seed): %v", err)
 	}
 	var live0 appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
 		t.Fatalf("seed applyIfChanged: %v", err)
 	}
 	if wc.applies != 1 {
@@ -797,7 +798,7 @@ func TestApplyIfChanged_CredentialProjectionItemsAtomic(t *testing.T) {
 		t.Fatalf("toApplyConfiguration #2: %v", err)
 	}
 	var live1 appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &live1, dep, ac2); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &live1, dep, ac2); err != nil {
 		t.Fatalf("applyIfChanged #1: %v", err)
 	}
 	if wc.applies != 2 {
@@ -825,7 +826,7 @@ func TestApplyIfChanged_CredentialProjectionItemsAtomic(t *testing.T) {
 	}
 	before := wc.applies
 	var live2 appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &live2, dep, ac3); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &live2, dep, ac3); err != nil {
 		t.Fatalf("applyIfChanged #2: %v", err)
 	}
 	if wc.applies != before {
@@ -890,7 +891,7 @@ func TestApplyIfChanged_ResyncSafetyNet(t *testing.T) {
 		t.Fatalf("toApplyConfiguration (seed): %v", err)
 	}
 	var live0 appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
 		t.Fatalf("seed applyIfChanged: %v", err)
 	}
 	if wc.applies != 1 {
@@ -903,7 +904,7 @@ func TestApplyIfChanged_ResyncSafetyNet(t *testing.T) {
 		t.Fatalf("toApplyConfiguration (fresh): %v", err)
 	}
 	var probeFresh appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &probeFresh, dep, freshAC); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &probeFresh, dep, freshAC); err != nil {
 		t.Fatalf("applyIfChanged (fresh): %v", err)
 	}
 	if wc.applies != 1 {
@@ -932,7 +933,7 @@ func TestApplyIfChanged_ResyncSafetyNet(t *testing.T) {
 		t.Fatalf("toApplyConfiguration (overdue): %v", err)
 	}
 	var probeOverdue appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &probeOverdue, dep, overdueAC); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &probeOverdue, dep, overdueAC); err != nil {
 		t.Fatalf("applyIfChanged (overdue): %v", err)
 	}
 	if wc.applies != 2 {
@@ -945,11 +946,344 @@ func TestApplyIfChanged_ResyncSafetyNet(t *testing.T) {
 		t.Fatalf("toApplyConfiguration (after): %v", err)
 	}
 	var probeAfter appsv1.Deployment
-	if err := applyIfChanged(ctx, cl, &probeAfter, dep, afterAC); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &probeAfter, dep, afterAC); err != nil {
 		t.Fatalf("applyIfChanged (after): %v", err)
 	}
 	if wc.applies != 2 {
 		t.Errorf("post-resync reconcile issued %d apply(s); want 0 (skip, marker refreshed)", wc.applies-2)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// resync deadline scheduling (review vllmop-189-nlc P2)
+// ---------------------------------------------------------------------------
+
+// TestNextResyncIn pins the helper that turns child resync deadlines into a
+// RequeueAfter. The contract the controllers rely on: the earliest non-zero
+// deadline wins; a deadline in the past yields 0 (requeue promptly); a deadline
+// beyond the period — or no deadline at all — yields the full period, so a stray
+// future marker can never push the safety net out further than one period.
+func TestNextResyncIn(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	period := applyResyncPeriod
+
+	tests := []struct {
+		name      string
+		deadlines []time.Time
+		want      time.Duration
+	}{
+		{"no deadlines → full period", nil, period},
+		{"all zero → full period", []time.Time{{}, {}}, period},
+		{"earliest wins", []time.Time{now.Add(7 * time.Minute), now.Add(3 * time.Minute), now.Add(9 * time.Minute)}, 3 * time.Minute},
+		{"past deadline clamps to 0", []time.Time{now.Add(-time.Minute)}, 0},
+		{"future beyond period clamps to period", []time.Time{now.Add(30 * time.Minute)}, period},
+		{"exact deadline preserved", []time.Time{now.Add(5 * time.Minute)}, 5 * time.Minute},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nextResyncIn(now, tc.deadlines...); got != tc.want {
+				t.Errorf("nextResyncIn(%v) = %v, want %v", tc.deadlines, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestResyncOverdue_FutureAndUnparseable pins the round-c hardening of the resync
+// gate: a marker in the FUTURE (clock skew or a hand-edit) or one that does not
+// parse is treated as overdue, so the net re-applies and re-stamps now instead of
+// letting the future timestamp push the next deadline out by the skew. A missing
+// marker is overdue too; a fresh marker is not.
+func TestResyncOverdue_FutureAndUnparseable(t *testing.T) {
+	marker := func(s string) map[string]any {
+		return map[string]any{"metadata": map[string]any{"annotations": map[string]any{lastApplyTimeAnnotation: s}}}
+	}
+	tests := []struct {
+		name  string
+		liveU map[string]any
+		want  bool
+	}{
+		{"missing marker → overdue", map[string]any{}, true},
+		{"unparseable marker → overdue", marker("not-a-timestamp"), true},
+		{"future marker → overdue", marker(time.Now().Add(1 * time.Hour).UTC().Format(time.RFC3339)), true},
+		{"fresh marker → not overdue", marker(time.Now().Add(-1 * time.Minute).UTC().Format(time.RFC3339)), false},
+		{"older than period → overdue", marker(time.Now().Add(-applyResyncPeriod - time.Minute).UTC().Format(time.RFC3339)), true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resyncOverdue(tc.liveU); got != tc.want {
+				t.Errorf("resyncOverdue = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestApplyIfChanged_ReturnsResyncDeadline pins the round-c change: applyIfChanged
+// returns the next resync deadline so the controllers can schedule a reconcile by
+// the EARLIEST child deadline. An apply returns applyTime + period; a skip
+// returns the live marker's time + period. Both land within (now, now+period], so
+// a Ready workload requeues to re-check its own resync instead of waiting for an
+// unrelated event to wake the controller.
+func TestApplyIfChanged_ReturnsResyncDeadline(t *testing.T) {
+	scheme := fullScheme(t)
+	ctx := context.Background()
+	dep := buildTestDeployment("vi", "ns", 1)
+
+	var wc writeCounter
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(wc.funcs()).Build()
+
+	// Apply path (seed): returns applyTime + period.
+	ac, err := toApplyConfiguration(dep)
+	if err != nil {
+		t.Fatalf("toApplyConfiguration (seed): %v", err)
+	}
+	var live0 appsv1.Deployment
+	deadline, err := applyIfChanged(ctx, cl, &live0, dep, ac)
+	if err != nil {
+		t.Fatalf("seed applyIfChanged: %v", err)
+	}
+	now := time.Now()
+	if deadline.IsZero() || deadline.Before(now) || deadline.After(now.Add(applyResyncPeriod)) {
+		t.Errorf("apply deadline = %v, want within (now, now+%v]", deadline, applyResyncPeriod)
+	}
+
+	// Skip path: a fresh marker returns markerTime + period, also within the cap.
+	freshAC, err := toApplyConfiguration(buildTestDeployment("vi", "ns", 1))
+	if err != nil {
+		t.Fatalf("toApplyConfiguration (fresh): %v", err)
+	}
+	var probe appsv1.Deployment
+	deadline2, err := applyIfChanged(ctx, cl, &probe, dep, freshAC)
+	if err != nil {
+		t.Fatalf("applyIfChanged (fresh): %v", err)
+	}
+	if wc.applies != 1 {
+		t.Fatalf("fresh-marker reconcile issued %d apply(s); want 0 (skip)", wc.applies-1)
+	}
+	if deadline2.IsZero() || deadline2.Before(now) || deadline2.After(time.Now().Add(applyResyncPeriod)) {
+		t.Errorf("skip deadline = %v, want within (now, now+%v]", deadline2, applyResyncPeriod)
+	}
+}
+
+// configMapEnvConfig returns an EffectiveConfig whose container carries one
+// EnvVar sourced from a ConfigMap key (name + key, optional unset), modelling a
+// preset-supplied reference the builder merges into the Deployment.
+func configMapEnvConfig() vllm.EffectiveConfig {
+	e := testEffectiveConfig()
+	e.Env = []corev1.EnvVar{{
+		Name: "CONFIG_FILE",
+		ValueFrom: &corev1.EnvVarSource{
+			ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "preset-config"},
+				Key:                  "config.yaml",
+			},
+		},
+	}}
+	return e
+}
+
+// setConfigMapRefOptional sets Optional on the named env var's ConfigMapKeyRef,
+// reporting whether the var was found.
+func setConfigMapRefOptional(dep *appsv1.Deployment, envName string, optional bool) bool {
+	for i := range dep.Spec.Template.Spec.Containers {
+		c := &dep.Spec.Template.Spec.Containers[i]
+		for j := range c.Env {
+			if c.Env[j].Name == envName && c.Env[j].ValueFrom != nil && c.Env[j].ValueFrom.ConfigMapKeyRef != nil {
+				c.Env[j].ValueFrom.ConfigMapKeyRef.Optional = ptr(optional)
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// TestApplyIfChanged_ConfigMapRefDriftResynced is the round-c regression for the
+// missed atomic ConfigMap reference change (review vllmop-189-nlc P2). A preset
+// renders a ConfigMap key reference (name + key, required). A second manager adds
+// optional: true — an EXTRA live key the one-way subset comparison cannot see, so
+// with a fresh marker the skip gate would suppress the correction and a new pod
+// could start without the configuration the preset requires. The resync safety
+// net closes that: once the marker is overdue the net forces a corrective apply
+// within the period instead of letting the drift survive indefinitely.
+func TestApplyIfChanged_ConfigMapRefDriftResynced(t *testing.T) {
+	scheme := fullScheme(t)
+	ctx := context.Background()
+	build := func() *appsv1.Deployment {
+		return buildDeploymentWith(configMapEnvConfig(), "vi", "ns", 1)
+	}
+
+	var wc writeCounter
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(wc.funcs()).Build()
+
+	// Seed: creates the Deployment and stamps hash + fresh marker.
+	dep := build()
+	ac, err := toApplyConfiguration(dep)
+	if err != nil {
+		t.Fatalf("toApplyConfiguration (seed): %v", err)
+	}
+	var live0 appsv1.Deployment
+	if _, err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
+		t.Fatalf("seed applyIfChanged: %v", err)
+	}
+	if wc.applies != 1 {
+		t.Fatalf("seed issued %d applies, want 1 (create)", wc.applies)
+	}
+
+	// A second field manager adds optional: true to the ConfigMap reference.
+	var live appsv1.Deployment
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &live); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !setConfigMapRefOptional(&live, "CONFIG_FILE", true) {
+		t.Fatalf("could not locate the ConfigMap env reference to drift")
+	}
+	if err := cl.Update(ctx, &live, client.FieldOwner("kubectl")); err != nil {
+		t.Fatalf("Update (add optional): %v", err)
+	}
+
+	// Fresh marker: the subset comparison cannot see the extra optional key, so
+	// the skip gate suppresses the correction. That is exactly the blind spot the
+	// resync net exists to bound — it is NOT a permanent skip, as the next case
+	// proves the net fires within the period.
+	ac2, err := toApplyConfiguration(build())
+	if err != nil {
+		t.Fatalf("toApplyConfiguration #2: %v", err)
+	}
+	var probeFresh appsv1.Deployment
+	if _, err := applyIfChanged(ctx, cl, &probeFresh, dep, ac2); err != nil {
+		t.Fatalf("applyIfChanged (fresh): %v", err)
+	}
+	if wc.applies != 1 {
+		t.Errorf("fresh-marker reconcile with drifted ref issued %d apply(s); want 0 (subset comparison cannot see the extra key)", wc.applies-1)
+	}
+
+	// Backdate the marker beyond the period: the resync net must now fire.
+	var cur appsv1.Deployment
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &cur); err != nil {
+		t.Fatalf("Get (backdate): %v", err)
+	}
+	if cur.Annotations == nil {
+		cur.Annotations = map[string]string{}
+	}
+	cur.Annotations[lastApplyTimeAnnotation] = time.Now().Add(-applyResyncPeriod - time.Minute).UTC().Format(time.RFC3339)
+	if err := cl.Update(ctx, &cur); err != nil {
+		t.Fatalf("Update (backdate marker): %v", err)
+	}
+
+	// Overdue marker: the resync net issues exactly one corrective apply even
+	// though the hash matches and the subset comparison would pass — the drift is
+	// caught within the period, not stranded.
+	ac3, err := toApplyConfiguration(build())
+	if err != nil {
+		t.Fatalf("toApplyConfiguration #3: %v", err)
+	}
+	var probeOverdue appsv1.Deployment
+	if _, err := applyIfChanged(ctx, cl, &probeOverdue, dep, ac3); err != nil {
+		t.Fatalf("applyIfChanged (overdue): %v", err)
+	}
+	if wc.applies != 2 {
+		t.Errorf("overdue-marker reconcile with drifted ref issued %d apply(s); want exactly 1 (resync safety net)", wc.applies-1)
+	}
+
+	// The corrective apply re-stamped a fresh marker; the next reconcile skips.
+	ac4, err := toApplyConfiguration(build())
+	if err != nil {
+		t.Fatalf("toApplyConfiguration #4: %v", err)
+	}
+	var probeAfter appsv1.Deployment
+	if _, err := applyIfChanged(ctx, cl, &probeAfter, dep, ac4); err != nil {
+		t.Fatalf("applyIfChanged (after): %v", err)
+	}
+	if wc.applies != 2 {
+		t.Errorf("post-resync reconcile issued %d apply(s); want 0 (marker refreshed)", wc.applies-2)
+	}
+}
+
+// noApplyInterceptor no-ops SSA Apply so a pre-seeded Deployment/Service stub
+// (carrying the status the Ready path reads) survives the reconcile unchanged.
+// The Ready-state test only cares about the controller's returned RequeueAfter,
+// not about the apply mutating the object.
+var noApplyInterceptor = interceptor.Funcs{
+	Apply: func(ctx context.Context, c client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+		return nil
+	},
+}
+
+// TestReconcile_ReadyStateSetsResyncRequeue is the round-c regression for the
+// "Ready workload has no scheduled requeue" finding (review vllmop-189-nlc P2).
+// Before the fix a Ready VLLMInstance returned an empty ctrl.Result, so the
+// resync safety net only fired when some unrelated event woke the controller and
+// drift could survive past the period. Now every successful reconcile — Ready or
+// not — schedules a requeue at the earliest child resync deadline, so the net
+// fires on its own within the period.
+func TestReconcile_ReadyStateSetsResyncRequeue(t *testing.T) {
+	scheme := fullScheme(t)
+
+	preset := &vllmv1alpha1.ModelPreset{
+		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns"},
+		Spec:       presetSpec(),
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "pvc", Namespace: "ns"}}
+	inst := &vllmv1alpha1.VLLMInstance{
+		ObjectMeta: metav1.ObjectMeta{Name: "vi", Namespace: "ns", Generation: 1},
+		Spec: vllmv1alpha1.VLLMInstanceSpec{
+			PresetRef: &vllmv1alpha1.PresetReference{Name: "p"},
+			PVCName:   "pvc",
+			HFToken:   corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "hf"}, Key: "token"},
+			Replicas:  ptr(int32(1)),
+		},
+	}
+	// Pre-seed a Deployment stub that already reports Ready, plus the Service, so
+	// Reconcile reaches the Ready exit. Apply is no-op'd (noApplyInterceptor), so
+	// the stub and its status survive the reconcile untouched.
+	depStub := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: inst.Name, Namespace: inst.Namespace, Generation: 1},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1,
+			ReadyReplicas:      1,
+			Conditions: []appsv1.DeploymentCondition{{
+				Type:   appsv1.DeploymentAvailable,
+				Status: corev1.ConditionTrue,
+			}},
+		},
+	}
+	svcStub := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc-" + inst.Name, Namespace: inst.Namespace},
+		Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP},
+	}
+
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&vllmv1alpha1.VLLMInstance{}).
+		WithObjects(preset, pvc, inst, depStub, svcStub).
+		WithInterceptorFuncs(noApplyInterceptor).
+		Build()
+
+	r := &VLLMInstanceReconciler{Client: cl, Scheme: scheme}
+	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(inst)})
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	// The regression: a Ready workload must now requeue on its own, at the resync
+	// deadline (capped at the period), instead of returning an empty result.
+	if res.RequeueAfter == 0 {
+		t.Errorf("Ready reconcile returned RequeueAfter=0; want a non-zero resync requeue")
+	}
+	if res.RequeueAfter > applyResyncPeriod {
+		t.Errorf("Ready reconcile RequeueAfter=%v exceeds the resync period %v (future marker must not push it out)", res.RequeueAfter, applyResyncPeriod)
+	}
+	if res.RequeueAfter <= applyResyncPeriod/2 {
+		t.Errorf("Ready reconcile RequeueAfter=%v is far below the resync period %v; want the next resync deadline", res.RequeueAfter, applyResyncPeriod)
+	}
+
+	// Sanity: the instance really is Ready (the test exercised the Ready exit).
+	var got vllmv1alpha1.VLLMInstance
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(inst), &got); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	cond := apimeta.FindStatusCondition(got.Status.Conditions, vllmv1alpha1.ConditionReady)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("expected Ready=True to exercise the Ready exit; got %+v", cond)
 	}
 }
 

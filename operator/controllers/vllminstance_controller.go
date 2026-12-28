@@ -191,7 +191,8 @@ func (r *VLLMInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, errors.Join(fmt.Errorf("encode deployment apply: %w", err), perr)
 	}
 	var liveDep appsv1.Deployment
-	if err := applyIfChanged(ctx, r.Client, &liveDep, dep, depAC); err != nil {
+	depDeadline, err := applyIfChanged(ctx, r.Client, &liveDep, dep, depAC)
+	if err != nil {
 		if setVLLMCondition(&instance, vllmv1alpha1.ConditionReady, metav1.ConditionFalse,
 			vllmv1alpha1.ReasonApplyFailed, fmt.Sprintf("apply Deployment: %v", err)) {
 			r.eventf(&instance, corev1.EventTypeWarning, vllmv1alpha1.ReasonApplyFailed,
@@ -210,7 +211,8 @@ func (r *VLLMInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, errors.Join(fmt.Errorf("encode service apply: %w", err), perr)
 	}
 	var liveSvc corev1.Service
-	if err := applyIfChanged(ctx, r.Client, &liveSvc, svc, svcAC); err != nil {
+	svcDeadline, err := applyIfChanged(ctx, r.Client, &liveSvc, svc, svcAC)
+	if err != nil {
 		if setVLLMCondition(&instance, vllmv1alpha1.ConditionReady, metav1.ConditionFalse,
 			vllmv1alpha1.ReasonApplyFailed, fmt.Sprintf("apply Service: %v", err)) {
 			r.eventf(&instance, corev1.EventTypeWarning, vllmv1alpha1.ReasonApplyFailed,
@@ -281,7 +283,17 @@ func (r *VLLMInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			vllmv1alpha1.ReasonScaledToZero, "spec.replicas=0; no pods serving")
 		instance.Status.Endpoint = ""
 		logger.V(1).Info("reconciled", "ready", false, "hash", hash, "scaledToZero", true)
-		return r.patchStatus(ctx, &instance, orig, ctrl.Result{RequeueAfter: time.Minute})
+		// Requeue at the earlier of the resync net and the one-minute status
+		// poll, so a scaled-to-zero workload still re-checks its own resync
+		// deadline (a Ready-style drift that survives the comparator is caught
+		// within the period, not stranded until some other event — review
+		// vllmop-189-nlc P2).
+		resyncIn := nextResyncIn(time.Now(), depDeadline, svcDeadline)
+		requeue := time.Minute
+		if resyncIn < requeue {
+			requeue = resyncIn
+		}
+		return r.patchStatus(ctx, &instance, orig, ctrl.Result{RequeueAfter: requeue})
 	}
 
 	// 7a. Endpoint. Service-type-aware (issue #75 supersedes the
@@ -318,11 +330,20 @@ func (r *VLLMInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		setVLLMCondition(&instance, vllmv1alpha1.ConditionReady, metav1.ConditionFalse, reason, msg)
 	}
 
-	requeue := ctrl.Result{}
+	// Schedule the resync net: requeue at the next resync deadline and, while
+	// not yet Ready, at the earlier one-minute progress poll. A Ready workload
+	// has no other scheduled requeue, so without this a drift the comparator
+	// misses (e.g. an atomic ConfigMap reference the subset check cannot see)
+	// would survive past the period until some unrelated event woke the
+	// controller (review vllmop-189-nlc P2). nextResyncIn clamps to
+	// [0, applyResyncPeriod], so a future or unparseable marker never pushes
+	// the net out further than one period.
+	resyncIn := nextResyncIn(time.Now(), depDeadline, svcDeadline)
+	requeue := ctrl.Result{RequeueAfter: resyncIn}
 	if !ready {
 		// Poll once per minute while we wait for the Deployment to progress; faster polling
 		// would be dominated by vLLM startup time anyway.
-		requeue = ctrl.Result{RequeueAfter: time.Minute}
+		requeue.RequeueAfter = min(resyncIn, time.Minute)
 	}
 	logger.V(1).Info("reconciled", "ready", ready, "hash", hash)
 	return r.patchStatus(ctx, &instance, orig, requeue)
