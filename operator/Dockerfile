@@ -3,6 +3,10 @@
 # 1.26.8 carried 8 fixable HIGH stdlib CVEs — CVE-2026-111943, -78667, -78669,
 # -97031, -97044, -97048, -97049, -97053 — all fixed in 1.26.12). Bump via
 # Dependabot's docker ecosystem.
+# The official golang images bake GOTOOLCHAIN=local, which makes the image
+# build ignore go.mod's toolchain directive and enforce only its `go`
+# directive — so a stale builder pin fails the build loudly instead of
+# silently shipping an older toolchain.
 FROM golang:1.26.12@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS builder
 WORKDIR /workspace
 

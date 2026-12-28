@@ -1,8 +1,6 @@
 module github.com/aatchison/deploy-vllm-k8s/operator
 
-go 1.26.0
-
-toolchain go1.26.12
+go 1.26.12
 
 require (
 	go.uber.org/automaxprocs v1.6.0
