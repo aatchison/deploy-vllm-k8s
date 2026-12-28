@@ -742,3 +742,112 @@ func setReplicas(obj client.Object, replicas int32) {
 	}
 	x.Spec.Replicas = &replicas
 }
+
+// TestReconcileStorageReadyConditionStableOnRepeatedUnsafeConfig is the
+// regression for review vllmop-189-nla P2. A persistently unsafe
+// replica/storage configuration used to refresh the StorageReady condition's
+// LastTransitionTime on every reconcile: the controller staged
+// StorageReady=True as soon as the PVC existed and then staged False when
+// replica/storage validation failed, so apimeta.SetStatusCondition saw two
+// transitions (False->True->False) per reconcile and minted a fresh
+// LastTransitionTime each time. The status deep-equal skip therefore never
+// fired (every reconcile re-wrote the status) and the timestamp misstated when
+// the unsafe condition began. The fix stages StorageReady=True only after
+// validation succeeds, so with a pre-existing False condition two consecutive
+// failed validations leave LastTransitionTime unchanged and issue no status
+// write.
+func TestReconcileStorageReadyConditionStableOnRepeatedUnsafeConfig(t *testing.T) {
+	tests := []struct {
+		name           string
+		object         client.Object
+		preset         client.Object
+		newObject      func() client.Object
+		makeReconciler func(client.Client) reconcileRunner
+		getCondition   func(client.Object) *metav1.Condition
+	}{
+		{
+			name:      "VLLMInstance",
+			object:    &vllmv1alpha1.VLLMInstance{ObjectMeta: metav1.ObjectMeta{Name: "vi", Namespace: "ns", Generation: 1}, Spec: vllmv1alpha1.VLLMInstanceSpec{PresetRef: &vllmv1alpha1.PresetReference{Name: "p"}, PVCName: "pvc", HFToken: corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "hf"}, Key: "token"}, Replicas: ptr(int32(2))}},
+			preset:    &vllmv1alpha1.ModelPreset{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns"}, Spec: presetSpec()},
+			newObject: func() client.Object { return &vllmv1alpha1.VLLMInstance{} },
+			makeReconciler: func(c client.Client) reconcileRunner {
+				return &VLLMInstanceReconciler{Client: c, APIReader: c}
+			},
+			getCondition: func(o client.Object) *metav1.Condition {
+				return findStorageCondition(o.(*vllmv1alpha1.VLLMInstance).Status.Conditions)
+			},
+		},
+		{
+			name:      "LongContextInstance",
+			object:    &vllmv1alpha1.LongContextInstance{ObjectMeta: metav1.ObjectMeta{Name: "lci", Namespace: "ns", Generation: 1}, Spec: vllmv1alpha1.LongContextInstanceSpec{PresetRef: &vllmv1alpha1.LongContextPresetReference{Name: "p"}, PVCName: "pvc", HFToken: corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "hf"}, Key: "token"}, Replicas: ptr(int32(2))}},
+			preset:    &vllmv1alpha1.LongContextPreset{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns"}, Spec: longContextPresetSpec()},
+			newObject: func() client.Object { return &vllmv1alpha1.LongContextInstance{} },
+			makeReconciler: func(c client.Client) reconcileRunner {
+				return &LongContextInstanceReconciler{Client: c, APIReader: c}
+			},
+			getCondition: func(o client.Object) *metav1.Condition {
+				return findStorageCondition(o.(*vllmv1alpha1.LongContextInstance).Status.Conditions)
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var wc writeCounter
+			// RWO PVC + replicas=2 is persistently unsafe, and there is no
+			// existing Deployment, so remediation is a no-op and the condition
+			// message is stable across reconciles.
+			pvc := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "pvc", Namespace: "ns"},
+				Spec:       corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}},
+			}
+			cl := fake.NewClientBuilder().
+				WithScheme(fullScheme(t)).
+				WithStatusSubresource(tc.object).
+				WithObjects(tc.object, tc.preset, pvc).
+				WithInterceptorFuncs(wc.funcs()).
+				Build()
+			r := tc.makeReconciler(cl)
+			ctx := context.Background()
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tc.object)}
+
+			// Reconcile #1 establishes the pre-existing False condition.
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("Reconcile #1: %v", err)
+			}
+			got := tc.newObject()
+			if err := cl.Get(ctx, req.NamespacedName, got); err != nil {
+				t.Fatalf("Get after Reconcile #1: %v", err)
+			}
+			cond1 := tc.getCondition(got)
+			if cond1 == nil || cond1.Status != metav1.ConditionFalse || cond1.Reason != vllmv1alpha1.ReasonReplicaStorageUnsafe {
+				t.Fatalf("StorageReady after Reconcile #1 = %+v, want False/%s", cond1, vllmv1alpha1.ReasonReplicaStorageUnsafe)
+			}
+			ltt1 := cond1.LastTransitionTime
+
+			// Two consecutive failed validations against the pre-existing False
+			// condition: the status skip must fire (0 writes) and
+			// LastTransitionTime must not move.
+			for i := 2; i <= 3; i++ {
+				before := wc.total()
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatalf("Reconcile #%d: %v", i, err)
+				}
+				if delta := wc.total() - before; delta != 0 {
+					t.Errorf("Reconcile #%d issued %d write(s) against an unchanged unsafe config; want 0 (the status skip must fire)", i, delta)
+				}
+				gotN := tc.newObject()
+				if err := cl.Get(ctx, req.NamespacedName, gotN); err != nil {
+					t.Fatalf("Get after Reconcile #%d: %v", i, err)
+				}
+				condN := tc.getCondition(gotN)
+				if condN == nil {
+					t.Fatalf("StorageReady condition missing after Reconcile #%d", i)
+				}
+				if !condN.LastTransitionTime.Time.Equal(ltt1.Time) {
+					t.Errorf("StorageReady LastTransitionTime refreshed on Reconcile #%d: %v -> %v (want unchanged; it misstates when the unsafe condition began)",
+						i, ltt1.Time.Format("15:04:05.000000"), condN.LastTransitionTime.Time.Format("15:04:05.000000"))
+				}
+			}
+		})
+	}
+}

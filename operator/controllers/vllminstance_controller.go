@@ -138,8 +138,6 @@ func (r *VLLMInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		_, perr := r.patchStatus(ctx, &instance, orig, ctrl.Result{})
 		return ctrl.Result{}, errors.Join(err, perr)
 	}
-	setVLLMCondition(&instance, vllmv1alpha1.ConditionStorageReady, metav1.ConditionTrue, vllmv1alpha1.ReasonPVCFound, "PVC exists")
-
 	// 3. Desired replicas.
 	replicas := int32(1)
 	if instance.Spec.Replicas != nil {
@@ -164,6 +162,13 @@ func (r *VLLMInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		r.setReadyFalse(&instance, vllmv1alpha1.ReasonReplicaStorageUnsafe, message)
 		return r.patchStatus(ctx, &instance, orig, ctrl.Result{})
 	}
+	// The PVC exists AND the replica/storage configuration is safe — only now
+	// stage StorageReady=True. Staging it right after the PVC probe (before
+	// validation) flips the condition False->True->False on every failed
+	// reconcile; SetStatusCondition refreshes LastTransitionTime on each
+	// transition, so the no-op status skip never fires and the timestamp
+	// misstates when the unsafe condition began (review vllmop-189-nla P2).
+	setVLLMCondition(&instance, vllmv1alpha1.ConditionStorageReady, metav1.ConditionTrue, vllmv1alpha1.ReasonPVCFound, "PVC exists")
 
 	ownerRef := metav1.OwnerReference{
 		APIVersion:         vllmv1alpha1.GroupVersion.String(),

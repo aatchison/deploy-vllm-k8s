@@ -254,6 +254,36 @@ func unstructuredContent(ac runtime.ApplyConfiguration) (map[string]any, bool) {
 	return u.UnstructuredContent(), true
 }
 
+// atomicFieldPaths lists object-content paths (dot-separated from the object
+// root) whose value the API server treats as a SINGLE ATOMIC unit: server-side
+// apply replaces the whole value and never merges it key-wise or element-wise.
+// For these paths the skip comparison must demand exact equality instead of the
+// one-way subset check used everywhere else.
+//
+// Why: the subset check ("desired ⊆ live") is blind to EXTRA live entries. For
+// a mergeable field that is safe — the extra entry is a server default or
+// another manager's addition that SSA would preserve anyway. For an atomic
+// field it is not safe: an extra entry changes the field's meaning. The
+// canonical case is Service spec.selector, which the v1 OpenAPI schema marks
+// atomic: BuildService renders the complete selector ({"app": instanceName}),
+// the API server injects no defaults into it, and a single hand-added key that
+// matches no pod empties the Service's endpoints — yet every desired key still
+// matches, so the subset gate would skip forever and leave the Service broken
+// (review vllmop-189-nla P1). Exact equality forces exactly one corrective
+// apply, whose forced SSA restores the whole selector map. spec.selector is
+// rendered by BuildDeployment as well (a LabelSelector); it is the Deployment's
+// immutable pod-selection identity and likewise takes no server defaults, so it
+// is compared exactly too.
+//
+// Criteria for adding a path here: (a) the operator's builder renders the field
+// as a complete value, (b) the API server injects no defaults inside it (exact
+// equality must not mismatch a healthy object), and (c) an extra live entry
+// would change the field's semantics. Fields failing (b) — containers, ports,
+// tolerations, env — keep the tolerant per-element subset comparison.
+var atomicFieldPaths = map[string]bool{
+	"spec.selector": true,
+}
+
 // satisfiedBy reports whether the live object already realizes every field
 // the desired apply configuration asserts. It is the gate that lets the
 // controllers skip an SSA apply whose effect is already present.
@@ -282,6 +312,13 @@ func unstructuredContent(ac runtime.ApplyConfiguration) (map[string]any, bool) {
 // perfectly healthy object and re-apply forever; per-element subset comparison
 // still catches any field the operator *did* render drifting.
 //
+// The one exception is a field the API server treats as atomic (see
+// atomicFieldPaths): there the subset check is unsafe because an EXTRA live
+// entry changes the field's meaning, so those paths demand exact equality.
+// Service spec.selector is the case that matters — a hand-added selector key
+// that matches no pod would otherwise be skipped forever, leaving the Service
+// with zero endpoints (review vllmop-189-nla P1).
+//
 // The comparison is deliberately conservative in the safe direction: anything
 // it cannot prove satisfied reads as "apply needed" (an idempotent SSA apply,
 // i.e. the pre-fix behaviour), never as "skip a change that is needed".
@@ -295,15 +332,36 @@ func unstructuredContent(ac runtime.ApplyConfiguration) (map[string]any, bool) {
 // hash, forcing exactly one corrective apply. satisfiedBy only has to prove
 // the positive case: every field this render asserts is present in live.
 func satisfiedBy(live, desired map[string]any) bool {
-	return satisfiedMap(live, desired)
+	return satisfiedMap("", live, desired)
 }
 
 // satisfiedMap reports whether live satisfies every asserted field of desired.
-func satisfiedMap(live, desired map[string]any) bool {
+// path is the dot-separated path of this map from the object root; it is only
+// used to recognize atomic fields (atomicFieldPaths).
+func satisfiedMap(path string, live, desired map[string]any) bool {
 	for k, dv := range desired {
+		childPath := k
+		if path != "" {
+			childPath = path + "." + k
+		}
 		lv, present := live[k]
 		if dv == nil {
 			// Operator asserts no value for this field; don't care.
+			continue
+		}
+		if atomicFieldPaths[childPath] {
+			// Atomic field: the whole value must be identical. An extra or
+			// missing live entry is a real difference, not a server default to
+			// tolerate (see atomicFieldPaths).
+			if !present {
+				if isEmptyContainer(dv) {
+					continue
+				}
+				return false
+			}
+			if !reflect.DeepEqual(lv, dv) {
+				return false
+			}
 			continue
 		}
 		if !present {
@@ -314,7 +372,7 @@ func satisfiedMap(live, desired map[string]any) bool {
 			}
 			return false
 		}
-		if !satisfiedValue(lv, dv) {
+		if !satisfiedValue(childPath, lv, dv) {
 			return false
 		}
 	}
@@ -322,8 +380,10 @@ func satisfiedMap(live, desired map[string]any) bool {
 }
 
 // satisfiedValue reports whether live satisfies desired for a single JSON
-// value (map, list, or scalar).
-func satisfiedValue(live, desired any) bool {
+// value (map, list, or scalar). path is the dot-separated path of the value
+// from the object root (list elements inherit the list's path; no atomic field
+// lives inside a list, so the index is not significant).
+func satisfiedValue(path string, live, desired any) bool {
 	if desired == nil {
 		return true
 	}
@@ -333,7 +393,7 @@ func satisfiedValue(live, desired any) bool {
 		if !ok {
 			return false
 		}
-		return satisfiedMap(l, d)
+		return satisfiedMap(path, l, d)
 	case []any:
 		l, ok := live.([]any)
 		if !ok {
@@ -343,7 +403,7 @@ func satisfiedValue(live, desired any) bool {
 			return false
 		}
 		for i := range d {
-			if !satisfiedValue(l[i], d[i]) {
+			if !satisfiedValue(path, l[i], d[i]) {
 				return false
 			}
 		}

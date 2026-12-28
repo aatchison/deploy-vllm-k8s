@@ -165,6 +165,30 @@ func TestSatisfiedBy(t *testing.T) {
 			desired: map[string]any{},
 			want:    true,
 		},
+		{
+			name:    "atomic spec.selector identical — satisfied",
+			live:    map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "vi"}}},
+			desired: map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "vi"}}},
+			want:    true,
+		},
+		{
+			name:    "atomic spec.selector with an extra live key — apply needed (P1 regression: a hand-added selector key that matches no pod empties endpoints)",
+			live:    map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "vi", "track": "absent"}}},
+			desired: map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "vi"}}},
+			want:    false,
+		},
+		{
+			name:    "atomic spec.selector missing a desired key — apply needed",
+			live:    map[string]any{"spec": map[string]any{"selector": map[string]any{}}},
+			desired: map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "vi"}}},
+			want:    false,
+		},
+		{
+			name:    "non-atomic spec field still tolerates extra live keys (subset unchanged)",
+			live:    map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "vi"}, "nodeSelector": map[string]any{"disk": "ssd", "extra": "added-by-someone"}}},
+			desired: map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "vi"}, "nodeSelector": map[string]any{"disk": "ssd"}}},
+			want:    true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -569,6 +593,91 @@ func TestApplyIfChanged_AppliesWhenProbeRemoved(t *testing.T) {
 	}
 	if wc.applies != before+1 {
 		t.Errorf("applyIfChanged issued %d apply call(s) for a subtractive render (probe removed); want exactly 1 corrective apply", wc.applies-before)
+	}
+}
+
+// TestApplyIfChanged_ServiceSelectorAtomic is the regression for review
+// vllmop-189-nla P1: Service spec.selector is an atomic field. The old subset
+// comparison treated an extra live selector key as "satisfied" (desired {app}
+// is a subset of live {app, track}), so a hand-added key that matches no pod —
+// which empties the Service's endpoints — was never corrected: every reconcile
+// skipped and the Service stayed broken. Atomic fields now demand exact
+// equality: the extra key forces exactly one corrective apply, whose forced SSA
+// restores the whole selector map, and the next reconcile skips.
+func TestApplyIfChanged_ServiceSelectorAtomic(t *testing.T) {
+	scheme := fullScheme(t)
+	ctx := context.Background()
+	ownerRef := metav1.OwnerReference{
+		APIVersion: "vllm.aatchison.io/v1alpha1",
+		Kind:       "LongContextInstance",
+		Name:       "vi",
+		UID:        "owner-uid",
+	}
+	buildSvc := func() *corev1.Service {
+		return vllm.BuildService("vi", "ns", corev1.ServiceTypeClusterIP, nil, ownerRef)
+	}
+
+	var wc writeCounter
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(wc.funcs()).Build()
+
+	// Seed: the first applyIfChanged creates the Service and stamps the hash.
+	svc := buildSvc()
+	ac, err := toApplyConfiguration(svc)
+	if err != nil {
+		t.Fatalf("toApplyConfiguration (seed): %v", err)
+	}
+	var live0 corev1.Service
+	if err := applyIfChanged(ctx, cl, &live0, svc, ac); err != nil {
+		t.Fatalf("seed applyIfChanged: %v", err)
+	}
+	if wc.applies != 1 {
+		t.Fatalf("seed issued %d applies, want 1 (create)", wc.applies)
+	}
+
+	// Someone else adds a selector key that matches no pod (a different field
+	// manager, so the operator's next apply is what must restore the field).
+	var got corev1.Service
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(svc), &got); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	got.Spec.Selector["track"] = "absent"
+	if err := cl.Update(ctx, &got, client.FieldOwner("kubectl")); err != nil {
+		t.Fatalf("Update (add unmatched selector key): %v", err)
+	}
+
+	// Same desired render: the atomic gate must detect the mismatch and issue
+	// exactly one corrective apply, which restores the selector.
+	ac2, err := toApplyConfiguration(buildSvc())
+	if err != nil {
+		t.Fatalf("toApplyConfiguration #2: %v", err)
+	}
+	var live1 corev1.Service
+	if err := applyIfChanged(ctx, cl, &live1, svc, ac2); err != nil {
+		t.Fatalf("applyIfChanged #1: %v", err)
+	}
+	if wc.applies != 2 {
+		t.Errorf("after an unmatched selector key was added, applyIfChanged issued %d total applies; want 2 (seed + exactly 1 corrective)", wc.applies)
+	}
+	var afterFix corev1.Service
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(svc), &afterFix); err != nil {
+		t.Fatalf("Get after corrective apply: %v", err)
+	}
+	if len(afterFix.Spec.Selector) != 1 || afterFix.Spec.Selector["app"] != "vi" {
+		t.Errorf("selector after corrective apply = %v, want exactly {app: vi} (atomic field restored)", afterFix.Spec.Selector)
+	}
+
+	// The next reconcile skips (0 writes).
+	ac3, err := toApplyConfiguration(buildSvc())
+	if err != nil {
+		t.Fatalf("toApplyConfiguration #3: %v", err)
+	}
+	before := wc.applies
+	var live2 corev1.Service
+	if err := applyIfChanged(ctx, cl, &live2, svc, ac3); err != nil {
+		t.Fatalf("applyIfChanged #2: %v", err)
+	}
+	if wc.applies != before {
+		t.Errorf("next reconcile issued %d apply(s) against a restored atomic selector; want 0 (skip)", wc.applies-before)
 	}
 }
 
