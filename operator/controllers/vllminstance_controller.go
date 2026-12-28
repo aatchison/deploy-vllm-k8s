@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -137,8 +138,6 @@ func (r *VLLMInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		_, perr := r.patchStatus(ctx, &instance, orig, ctrl.Result{})
 		return ctrl.Result{}, errors.Join(err, perr)
 	}
-	setVLLMCondition(&instance, vllmv1alpha1.ConditionStorageReady, metav1.ConditionTrue, vllmv1alpha1.ReasonPVCFound, "PVC exists")
-
 	// 3. Desired replicas.
 	replicas := int32(1)
 	if instance.Spec.Replicas != nil {
@@ -163,6 +162,13 @@ func (r *VLLMInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		r.setReadyFalse(&instance, vllmv1alpha1.ReasonReplicaStorageUnsafe, message)
 		return r.patchStatus(ctx, &instance, orig, ctrl.Result{})
 	}
+	// The PVC exists AND the replica/storage configuration is safe — only now
+	// stage StorageReady=True. Staging it right after the PVC probe (before
+	// validation) flips the condition False->True->False on every failed
+	// reconcile; SetStatusCondition refreshes LastTransitionTime on each
+	// transition, so the no-op status skip never fires and the timestamp
+	// misstates when the unsafe condition began (review vllmop-189-nla P2).
+	setVLLMCondition(&instance, vllmv1alpha1.ConditionStorageReady, metav1.ConditionTrue, vllmv1alpha1.ReasonPVCFound, "PVC exists")
 
 	ownerRef := metav1.OwnerReference{
 		APIVersion:         vllmv1alpha1.GroupVersion.String(),
@@ -184,7 +190,9 @@ func (r *VLLMInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		_, perr := r.patchStatus(ctx, &instance, orig, ctrl.Result{})
 		return ctrl.Result{}, errors.Join(fmt.Errorf("encode deployment apply: %w", err), perr)
 	}
-	if err := r.Apply(ctx, depAC, fieldOwner, client.ForceOwnership); err != nil {
+	var liveDep appsv1.Deployment
+	depDeadline, err := applyIfChanged(ctx, r.Client, &liveDep, dep, depAC)
+	if err != nil {
 		if setVLLMCondition(&instance, vllmv1alpha1.ConditionReady, metav1.ConditionFalse,
 			vllmv1alpha1.ReasonApplyFailed, fmt.Sprintf("apply Deployment: %v", err)) {
 			r.eventf(&instance, corev1.EventTypeWarning, vllmv1alpha1.ReasonApplyFailed,
@@ -202,7 +210,9 @@ func (r *VLLMInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		_, perr := r.patchStatus(ctx, &instance, orig, ctrl.Result{})
 		return ctrl.Result{}, errors.Join(fmt.Errorf("encode service apply: %w", err), perr)
 	}
-	if err := r.Apply(ctx, svcAC, fieldOwner, client.ForceOwnership); err != nil {
+	var liveSvc corev1.Service
+	svcDeadline, err := applyIfChanged(ctx, r.Client, &liveSvc, svc, svcAC)
+	if err != nil {
 		if setVLLMCondition(&instance, vllmv1alpha1.ConditionReady, metav1.ConditionFalse,
 			vllmv1alpha1.ReasonApplyFailed, fmt.Sprintf("apply Service: %v", err)) {
 			r.eventf(&instance, corev1.EventTypeWarning, vllmv1alpha1.ReasonApplyFailed,
@@ -273,7 +283,17 @@ func (r *VLLMInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			vllmv1alpha1.ReasonScaledToZero, "spec.replicas=0; no pods serving")
 		instance.Status.Endpoint = ""
 		logger.V(1).Info("reconciled", "ready", false, "hash", hash, "scaledToZero", true)
-		return r.patchStatus(ctx, &instance, orig, ctrl.Result{RequeueAfter: time.Minute})
+		// Requeue at the earlier of the resync net and the one-minute status
+		// poll, so a scaled-to-zero workload still re-checks its own resync
+		// deadline (a Ready-style drift that survives the comparator is caught
+		// within the period, not stranded until some other event — review
+		// vllmop-189-nlc P2).
+		resyncIn := nextResyncIn(time.Now(), depDeadline, svcDeadline)
+		requeue := time.Minute
+		if resyncIn < requeue {
+			requeue = resyncIn
+		}
+		return r.patchStatus(ctx, &instance, orig, ctrl.Result{RequeueAfter: requeue})
 	}
 
 	// 7a. Endpoint. Service-type-aware (issue #75 supersedes the
@@ -310,11 +330,20 @@ func (r *VLLMInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		setVLLMCondition(&instance, vllmv1alpha1.ConditionReady, metav1.ConditionFalse, reason, msg)
 	}
 
-	requeue := ctrl.Result{}
+	// Schedule the resync net: requeue at the next resync deadline and, while
+	// not yet Ready, at the earlier one-minute progress poll. A Ready workload
+	// has no other scheduled requeue, so without this a drift the comparator
+	// misses (e.g. an atomic ConfigMap reference the subset check cannot see)
+	// would survive past the period until some unrelated event woke the
+	// controller (review vllmop-189-nlc P2). nextResyncIn clamps to
+	// [0, applyResyncPeriod], so a future or unparseable marker never pushes
+	// the net out further than one period.
+	resyncIn := nextResyncIn(time.Now(), depDeadline, svcDeadline)
+	requeue := ctrl.Result{RequeueAfter: resyncIn}
 	if !ready {
 		// Poll once per minute while we wait for the Deployment to progress; faster polling
 		// would be dominated by vLLM startup time anyway.
-		requeue = ctrl.Result{RequeueAfter: time.Minute}
+		requeue.RequeueAfter = min(resyncIn, time.Minute)
 	}
 	logger.V(1).Info("reconciled", "ready", ready, "hash", hash)
 	return r.patchStatus(ctx, &instance, orig, requeue)
@@ -325,7 +354,17 @@ func (r *VLLMInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 // avoids the stale-resourceVersion conflict that PUT triggers when another
 // reconcile fires from an Owns() watch in parallel. On Conflict we surface the
 // error so the workqueue applies exponential backoff rather than hot-looping.
+//
+// Steady-state reconciles stage exactly the status values they read back, so
+// the merge patch would be empty — but controller-runtime v0.24 still sends
+// the request, and every request passes through admission (item 250: these
+// no-op status writes were a large share of the cluster's report churn).
+// apimeta.SetStatusCondition preserves LastTransitionTime on no-ops, so a
+// deep-equal status is precisely an empty patch: skip the API call.
 func (r *VLLMInstanceReconciler) patchStatus(ctx context.Context, instance, orig *vllmv1alpha1.VLLMInstance, res ctrl.Result) (ctrl.Result, error) {
+	if reflect.DeepEqual(orig.Status, instance.Status) {
+		return res, nil
+	}
 	if err := r.Status().Patch(ctx, instance, client.MergeFrom(orig)); err != nil {
 		// Conflicts surface as a normal error so controller-runtime's workqueue
 		// can apply exponential backoff. Returning Result{Requeue: true}, nil
