@@ -13,6 +13,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -511,19 +512,67 @@ func unstructuredContent(ac runtime.ApplyConfiguration) (map[string]any, bool) {
 // path, so the path below is stable across every container. The API server
 // injects no default inside a key reference, so exact equality does not mismatch
 // a healthy object.
-var atomicFieldPaths = map[string]bool{
-	"spec.selector": true,
-	// HF-token and API-key credential projections (see the doc above). The
+//
+// The Downward API env selectors are the fourth member of this class, and the
+// first whose exact comparison must apply Kubernetes default semantics. A
+// preset can render EnvVar valueFrom references to ResourceFieldSelector
+// (Downward API container resources, e.g. limits.memory with an explicit 1Mi
+// divisor) and ObjectFieldSelector (Downward API fields, e.g. metadata.name);
+// both are atomic in the v1 schema (+structType=atomic). A valid desired
+// reference can leave containerName unset — the kubelet then reads the CURRENT
+// container's resource — and a second manager adding only containerName passes
+// the subset gate: the API's env-selector validation accepts any container name
+// without checking membership, and the kubelet resolves a nonempty name against
+// the pod and fails the pod when it cannot find it. The builder uses the
+// Recreate strategy, so an unrepaired bad name can take the serving pod down
+// before its replacement can start (review vllmop-189-nle P2). Unlike the
+// members above, these two selectors carry optional fields the control plane
+// gives defaults to — a ResourceFieldSelector divisor the render leaves unset
+// means the default "1" to the kubelet (ExtractContainerResourceValue
+// substitutes exactly that, and validation treats zero as unset), and an
+// ObjectFieldSelector apiVersion the render leaves empty is defaulted to "v1"
+// on write (SetDefaults_ObjectFieldSelector) — so exact equality alone would
+// mismatch a healthy object and re-apply forever. Their comparison
+// (atomicValuesEqual) applies those defaults to both sides first; containerName,
+// resource and fieldPath are compared exactly.
+//
+// The paths are named constants because atomicValuesEqual dispatches the
+// default-semantics comparisons on the two Downward API selector paths: the
+// strings must not drift apart from the map entries.
+const (
+	// spec.selector: the Service's pod-selection identity; BuildDeployment
+	// renders the same LabelSelector on the Deployment.
+	selectorPath = "spec.selector"
+	// secretItemsPath: the HF-token and API-key credential projections. The
 	// path is the same for both volumes because volumes is a granular list and
 	// its elements inherit the list path.
-	"spec.template.spec.volumes.secret.items": true,
-	// EnvVar valueFrom key references (see the doc above). The paths are stable
-	// across every container because containers is a granular list and its
-	// elements inherit the list path. ConfigMapKeySelector and SecretKeySelector
-	// are atomic in the v1 schema; an added optional: true on a required reference
-	// must not be skipped while the marker is fresh.
-	"spec.template.spec.containers.env.valueFrom.configMapKeyRef": true,
-	"spec.template.spec.containers.env.valueFrom.secretKeyRef":    true,
+	secretItemsPath = "spec.template.spec.volumes.secret.items"
+	// The env valueFrom key references. The paths are stable across every
+	// container because containers is a granular list and its elements inherit
+	// the list path. ConfigMapKeySelector and SecretKeySelector are atomic in
+	// the v1 schema; an added optional: true on a required reference must not
+	// be skipped while the marker is fresh.
+	configMapKeyRefPath = "spec.template.spec.containers.env.valueFrom.configMapKeyRef"
+	secretKeyRefPath    = "spec.template.spec.containers.env.valueFrom.secretKeyRef"
+	// The env valueFrom Downward API selectors. Atomic in the v1 schema, but
+	// unlike the members above they carry optional fields the control plane
+	// gives defaults to, so their comparison applies those defaults first
+	// (atomicValuesEqual).
+	resourceFieldRefPath = "spec.template.spec.containers.env.valueFrom.resourceFieldRef"
+	fieldRefPath         = "spec.template.spec.containers.env.valueFrom.fieldRef"
+)
+
+var atomicFieldPaths = map[string]bool{
+	selectorPath:        true,
+	secretItemsPath:     true,
+	configMapKeyRefPath: true,
+	secretKeyRefPath:    true,
+	// Downward API env selectors (see the doc above): a second manager adding
+	// containerName to a desired resource reference must not be skipped while
+	// the marker is fresh — under the Recreate strategy a bad name can stop the
+	// replacement pod from starting.
+	resourceFieldRefPath: true,
+	fieldRefPath:         true,
 }
 
 // satisfiedBy reports whether the live object already realizes every field
@@ -556,15 +605,21 @@ var atomicFieldPaths = map[string]bool{
 //
 // The one exception is a field the API server treats as atomic (see
 // atomicFieldPaths): there the subset check is unsafe because an EXTRA live
-// entry changes the field's meaning, so those paths demand exact equality. Three
+// entry changes the field's meaning, so those paths demand exact equality —
+// for the two Downward API env selectors, exact equality with the Kubernetes
+// default semantics applied to both sides first (see atomicValuesEqual). Four
 // cases matter — Service/Deployment spec.selector (a hand-added selector key
 // that matches no pod would otherwise be skipped forever, leaving the Service
 // with zero endpoints, review vllmop-189-nla P1), the credential projection
 // volumes[].secret.items (a second manager adding an item mode 0777 would
-// otherwise leave the token file world-readable, review vllmop-189-nlb P2), and
+// otherwise leave the token file world-readable, review vllmop-189-nlb P2),
 // the env valueFrom ConfigMap/Secret key references (a second manager adding
 // optional: true to a required reference would otherwise let a new pod start
-// without required configuration, review vllmop-189-nld P2).
+// without required configuration, review vllmop-189-nld P2), and the env
+// valueFrom Downward API resource/field selectors (a second manager adding
+// containerName to a desired resource reference would otherwise let a
+// replacement pod fail to start under the Recreate strategy, review
+// vllmop-189-nle P2).
 //
 // The comparison is deliberately conservative in the safe direction: anything
 // it cannot prove satisfied reads as "apply needed" (an idempotent SSA apply,
@@ -604,14 +659,16 @@ func satisfiedMap(path string, live, desired map[string]any) bool {
 		if atomicFieldPaths[childPath] {
 			// Atomic field: the whole value must be identical. An extra or
 			// missing live entry is a real difference, not a server default to
-			// tolerate (see atomicFieldPaths).
+			// tolerate (see atomicFieldPaths). The two Downward API selectors
+			// carry control-plane defaults, so their comparison applies those
+			// defaults to both sides first (atomicValuesEqual).
 			if !present {
 				if isEmptyContainer(dv) {
 					continue
 				}
 				return false
 			}
-			if !reflect.DeepEqual(lv, dv) {
+			if !atomicValuesEqual(childPath, lv, dv) {
 				return false
 			}
 			continue
@@ -665,6 +722,130 @@ func satisfiedValue(path string, live, desired any) bool {
 		// DefaultUnstructuredConverter.ToUnstructured, so numeric types agree.
 		return reflect.DeepEqual(live, desired)
 	}
+}
+
+// atomicValuesEqual reports whether the live and desired values of an atomic
+// field are equal. Most atomic fields (spec.selector, the credential projection
+// items, the env key references) take no server or kubelet defaults, so exact
+// equality is the right test. The two Downward API env selectors do: a
+// ResourceFieldSelector divisor the render leaves unset means the default "1"
+// to the kubelet, and an ObjectFieldSelector apiVersion the render leaves empty
+// is defaulted to "v1" on write. Their comparison applies those defaults to
+// BOTH sides before the exact comparison, so a healthy object — live carrying
+// the default the render never asked for — still skips, while any real
+// difference (a containerName pointing at another or a nonexistent container,
+// a changed divisor, a changed fieldPath) reads as apply needed.
+func atomicValuesEqual(path string, live, desired any) bool {
+	switch path {
+	case resourceFieldRefPath:
+		return resourceFieldSelectorsEqual(live, desired)
+	case fieldRefPath:
+		return objectFieldSelectorsEqual(live, desired)
+	default:
+		return reflect.DeepEqual(live, desired)
+	}
+}
+
+// resourceFieldSelectorsEqual compares two unstructured
+// ResourceFieldSelector values with Kubernetes default semantics.
+//
+// containerName and resource are compared exactly. An empty containerName means
+// "the container running this variable" and takes no default: the API's
+// env-selector validation accepts any name without checking membership, and the
+// kubelet resolves a nonempty name against the pod and fails the pod when it
+// cannot find it — so a live containerName the render does not assert is real
+// drift, in either direction.
+//
+// The divisor is compared by Quantity value with the documented default applied:
+// an unset divisor (missing, empty, or the zero quantity the converter
+// serializes it as, "0") means "1" — the kubelet substitutes exactly that
+// (pkg/api/v1/resource/helpers.go ExtractContainerResourceValue) and the API
+// server's validation treats zero as unset — so it compares equal to an
+// explicit "1". Any other pair of divisors must be numerically equal ("1024Ki"
+// equals "1Mi"); a divisor that does not parse reads as unequal (apply needed —
+// the conservative direction).
+func resourceFieldSelectorsEqual(live, desired any) bool {
+	lm, lok := live.(map[string]any)
+	dm, dok := desired.(map[string]any)
+	if !lok || !dok {
+		return reflect.DeepEqual(live, desired)
+	}
+	if unstructuredString(lm["containerName"]) != unstructuredString(dm["containerName"]) {
+		return false
+	}
+	if unstructuredString(lm["resource"]) != unstructuredString(dm["resource"]) {
+		return false
+	}
+	return divisorsEqual(lm["divisor"], dm["divisor"])
+}
+
+// objectFieldSelectorsEqual compares two unstructured ObjectFieldSelector values
+// with Kubernetes default semantics: fieldPath is compared exactly, and
+// apiVersion with the API server's default applied — an empty apiVersion is
+// defaulted to "v1" on write (SetDefaults_ObjectFieldSelector), so an unset
+// apiVersion compares equal to an explicit "v1".
+func objectFieldSelectorsEqual(live, desired any) bool {
+	lm, lok := live.(map[string]any)
+	dm, dok := desired.(map[string]any)
+	if !lok || !dok {
+		return reflect.DeepEqual(live, desired)
+	}
+	if unstructuredString(lm["fieldPath"]) != unstructuredString(dm["fieldPath"]) {
+		return false
+	}
+	la, da := unstructuredString(lm["apiVersion"]), unstructuredString(dm["apiVersion"])
+	if la == "" {
+		la = "v1"
+	}
+	if da == "" {
+		da = "v1"
+	}
+	return la == da
+}
+
+// unstructuredString reads a map value as a string. A missing key or a
+// non-string value reads as the empty string — the JSON serialization of an
+// unset optional string (omitempty) — so an unset field compares equal to an
+// empty one.
+func unstructuredString(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+// divisorsEqual compares two unstructured divisor values by Quantity value. An
+// unset divisor — missing, empty, or the zero quantity "0" the converter
+// serializes an unset resource.Quantity as — is the documented default "1" (see
+// resourceFieldSelectorsEqual). Otherwise the quantities must be numerically
+// equal. A present value that does not parse as a Quantity reads as unequal,
+// falling back to exact equality (apply needed).
+func divisorsEqual(live, desired any) bool {
+	lq, lok := parseDivisor(live)
+	dq, dok := parseDivisor(desired)
+	if !lok || !dok {
+		return reflect.DeepEqual(live, desired)
+	}
+	if lq.Sign() == 0 {
+		lq = resource.MustParse("1")
+	}
+	if dq.Sign() == 0 {
+		dq = resource.MustParse("1")
+	}
+	return lq.Cmp(dq) == 0
+}
+
+// parseDivisor normalizes an unstructured divisor value: a missing or empty
+// value is the unset divisor, the zero Quantity. The bool is false when a
+// present value is not a string or does not parse as a Quantity.
+func parseDivisor(v any) (resource.Quantity, bool) {
+	s, ok := v.(string)
+	if !ok || s == "" {
+		return resource.Quantity{}, true
+	}
+	q, err := resource.ParseQuantity(s)
+	if err != nil {
+		return resource.Quantity{}, false
+	}
+	return q, true
 }
 
 // isEmptyContainer reports whether v is an empty map or empty list — the only

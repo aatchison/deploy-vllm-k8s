@@ -8,6 +8,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -219,6 +220,146 @@ func TestSatisfiedBy(t *testing.T) {
 					"secretName": "hf", "defaultMode": int64(256),
 					"items": []any{map[string]any{"key": "token", "path": "token"}},
 				}}},
+			}}}},
+			want: false,
+		},
+		{
+			name: "atomic resourceFieldRef identical — satisfied",
+			live: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "vllm", "env": []any{map[string]any{
+					"name": "MEM_LIMIT",
+					"valueFrom": map[string]any{"resourceFieldRef": map[string]any{
+						"resource": "limits.memory", "divisor": "1Mi",
+					}},
+				}}}},
+			}}}},
+			desired: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "vllm", "env": []any{map[string]any{
+					"name": "MEM_LIMIT",
+					"valueFrom": map[string]any{"resourceFieldRef": map[string]any{
+						"resource": "limits.memory", "divisor": "1Mi",
+					}},
+				}}}},
+			}}}},
+			want: true,
+		},
+		{
+			name: "atomic resourceFieldRef gains a containerName — apply needed (P2 regression: a second manager adding containerName to a desired reference passes the subset gate, and under the Recreate strategy a name the pod does not contain stops the replacement pod from starting)",
+			live: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "vllm", "env": []any{map[string]any{
+					"name": "MEM_LIMIT",
+					"valueFrom": map[string]any{"resourceFieldRef": map[string]any{
+						"resource": "limits.memory", "divisor": "1Mi", "containerName": "not-in-this-pod",
+					}},
+				}}}},
+			}}}},
+			desired: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "vllm", "env": []any{map[string]any{
+					"name": "MEM_LIMIT",
+					"valueFrom": map[string]any{"resourceFieldRef": map[string]any{
+						"resource": "limits.memory", "divisor": "1Mi",
+					}},
+				}}}},
+			}}}},
+			want: false,
+		},
+		{
+			name: "atomic resourceFieldRef unset divisor equals the default — satisfied (the render serializes an unset divisor as the zero quantity \"0\"; the control plane treats it as \"1\", so a live \"1\" is not drift)",
+			live: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "vllm", "env": []any{map[string]any{
+					"name": "MEM_LIMIT",
+					"valueFrom": map[string]any{"resourceFieldRef": map[string]any{
+						"resource": "limits.memory", "divisor": "1",
+					}},
+				}}}},
+			}}}},
+			desired: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "vllm", "env": []any{map[string]any{
+					"name": "MEM_LIMIT",
+					"valueFrom": map[string]any{"resourceFieldRef": map[string]any{
+						"resource": "limits.memory", "divisor": "0",
+					}},
+				}}}},
+			}}}},
+			want: true,
+		},
+		{
+			name: "atomic resourceFieldRef equivalent divisors in different forms — satisfied (Quantity value equality: 1024Ki is 1Mi)",
+			live: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "vllm", "env": []any{map[string]any{
+					"name": "MEM_LIMIT",
+					"valueFrom": map[string]any{"resourceFieldRef": map[string]any{
+						"resource": "limits.memory", "divisor": "1024Ki",
+					}},
+				}}}},
+			}}}},
+			desired: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "vllm", "env": []any{map[string]any{
+					"name": "MEM_LIMIT",
+					"valueFrom": map[string]any{"resourceFieldRef": map[string]any{
+						"resource": "limits.memory", "divisor": "1Mi",
+					}},
+				}}}},
+			}}}},
+			want: true,
+		},
+		{
+			name: "atomic resourceFieldRef divisor drifts — apply needed",
+			live: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "vllm", "env": []any{map[string]any{
+					"name": "MEM_LIMIT",
+					"valueFrom": map[string]any{"resourceFieldRef": map[string]any{
+						"resource": "limits.memory", "divisor": "1Gi",
+					}},
+				}}}},
+			}}}},
+			desired: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "vllm", "env": []any{map[string]any{
+					"name": "MEM_LIMIT",
+					"valueFrom": map[string]any{"resourceFieldRef": map[string]any{
+						"resource": "limits.memory", "divisor": "1Mi",
+					}},
+				}}}},
+			}}}},
+			want: false,
+		},
+		{
+			name: "atomic fieldRef unset apiVersion equals the server default — satisfied (an empty apiVersion is defaulted to \"v1\" on write, so a live \"v1\" against a render that asserts none is not drift)",
+			live: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "vllm", "env": []any{map[string]any{
+					"name": "POD_NAME",
+					"valueFrom": map[string]any{"fieldRef": map[string]any{
+						"apiVersion": "v1", "fieldPath": "metadata.name",
+					}},
+				}}}},
+			}}}},
+			desired: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "vllm", "env": []any{map[string]any{
+					"name": "POD_NAME",
+					"valueFrom": map[string]any{"fieldRef": map[string]any{
+						"fieldPath": "metadata.name",
+					}},
+				}}}},
+			}}}},
+			want: true,
+		},
+		{
+			name: "atomic fieldRef fieldPath drifts — apply needed",
+			live: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "vllm", "env": []any{map[string]any{
+					"name": "POD_NAME",
+					"valueFrom": map[string]any{"fieldRef": map[string]any{
+						"apiVersion": "v1", "fieldPath": "metadata.namespace",
+					}},
+				}}}},
+			}}}},
+			desired: map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "vllm", "env": []any{map[string]any{
+					"name": "POD_NAME",
+					"valueFrom": map[string]any{"fieldRef": map[string]any{
+						"fieldPath": "metadata.name",
+					}},
+				}}}},
 			}}}},
 			want: false,
 		},
@@ -1255,6 +1396,294 @@ func TestApplyIfChanged_ConfigMapRefDriftCorrected(t *testing.T) {
 	}
 	if wc.applies != 2 {
 		t.Errorf("post-correction reconcile issued %d apply(s); want 0 (skip, reference restored + marker fresh)", wc.applies-2)
+	}
+}
+
+// resourceFieldEnvConfig returns an EffectiveConfig whose container carries one
+// EnvVar sourced from a Downward API resource field reference — limits.memory
+// with an explicit 1Mi divisor and containerName unset, so the reference
+// implicitly selects the container running the variable. It models a
+// preset-supplied reference the builder merges into the Deployment.
+func resourceFieldEnvConfig() vllm.EffectiveConfig {
+	e := testEffectiveConfig()
+	e.Env = []corev1.EnvVar{{
+		Name: "MEM_LIMIT",
+		ValueFrom: &corev1.EnvVarSource{
+			ResourceFieldRef: &corev1.ResourceFieldSelector{
+				Resource: "limits.memory",
+				Divisor:  resource.MustParse("1Mi"),
+			},
+		},
+	}}
+	return e
+}
+
+// unsetDivisorResourceFieldEnvConfig is resourceFieldEnvConfig with the divisor
+// left unset: the render serializes it as the zero quantity "0", which the
+// control plane treats as the default "1".
+func unsetDivisorResourceFieldEnvConfig() vllm.EffectiveConfig {
+	e := testEffectiveConfig()
+	e.Env = []corev1.EnvVar{{
+		Name: "MEM_LIMIT",
+		ValueFrom: &corev1.EnvVarSource{
+			ResourceFieldRef: &corev1.ResourceFieldSelector{
+				Resource: "limits.memory",
+			},
+		},
+	}}
+	return e
+}
+
+// setResourceFieldRefContainerName sets ContainerName on the named env var's
+// ResourceFieldRef, reporting whether the var was found.
+func setResourceFieldRefContainerName(dep *appsv1.Deployment, envName, containerName string) bool {
+	for i := range dep.Spec.Template.Spec.Containers {
+		c := &dep.Spec.Template.Spec.Containers[i]
+		for j := range c.Env {
+			if c.Env[j].Name == envName && c.Env[j].ValueFrom != nil && c.Env[j].ValueFrom.ResourceFieldRef != nil {
+				c.Env[j].ValueFrom.ResourceFieldRef.ContainerName = containerName
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// setResourceFieldRefDivisor sets Divisor on the named env var's
+// ResourceFieldRef, reporting whether the var was found.
+func setResourceFieldRefDivisor(dep *appsv1.Deployment, envName string, divisor resource.Quantity) bool {
+	for i := range dep.Spec.Template.Spec.Containers {
+		c := &dep.Spec.Template.Spec.Containers[i]
+		for j := range c.Env {
+			if c.Env[j].Name == envName && c.Env[j].ValueFrom != nil && c.Env[j].ValueFrom.ResourceFieldRef != nil {
+				c.Env[j].ValueFrom.ResourceFieldRef.Divisor = divisor
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// resourceFieldRef reads back the named env var's ResourceFieldRef. It fails
+// the test's assumptions by returning ok=false when the var or reference is
+// absent.
+func resourceFieldRef(dep *appsv1.Deployment, envName string) (*corev1.ResourceFieldSelector, bool) {
+	for i := range dep.Spec.Template.Spec.Containers {
+		c := &dep.Spec.Template.Spec.Containers[i]
+		for j := range c.Env {
+			if c.Env[j].Name == envName && c.Env[j].ValueFrom != nil && c.Env[j].ValueFrom.ResourceFieldRef != nil {
+				return c.Env[j].ValueFrom.ResourceFieldRef, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// TestApplyIfChanged_ResourceFieldRefDriftCorrected is the round-e regression
+// for the Downward API resource reference drift (review vllmop-189-nle P2). A
+// preset renders a resourceFieldRef selecting limits.memory with an explicit
+// 1Mi divisor and no containerName, implicitly selecting the current container.
+// ResourceFieldSelector is atomic in the schema, so the selector is compared as
+// a whole value: a second manager adding ONLY containerName — pointing at a
+// container that is not in the pod, or at a sidecar whose resources would be
+// read instead — is caught on the drift event itself, not deferred to the
+// resync period. The builder uses the Recreate strategy, so an unrepaired bad
+// name can stop the replacement pod from starting while the existing serving
+// pod is already down. The corrective forced SSA apply restores the whole
+// selector (containerName unset again), and the next reconcile skips.
+func TestApplyIfChanged_ResourceFieldRefDriftCorrected(t *testing.T) {
+	scheme := fullScheme(t)
+	ctx := context.Background()
+	build := func() *appsv1.Deployment {
+		return buildDeploymentWith(resourceFieldEnvConfig(), "vi", "ns", 1)
+	}
+
+	var wc writeCounter
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(wc.funcs()).Build()
+
+	// Seed: creates the Deployment and stamps hash + fresh marker. The
+	// reference carries no containerName (the current container).
+	dep := build()
+	ac, err := toApplyConfiguration(dep)
+	if err != nil {
+		t.Fatalf("toApplyConfiguration (seed): %v", err)
+	}
+	var live0 appsv1.Deployment
+	if _, err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
+		t.Fatalf("seed applyIfChanged: %v", err)
+	}
+	if wc.applies != 1 {
+		t.Fatalf("seed issued %d applies, want 1 (create)", wc.applies)
+	}
+	// live0 is not populated on the create path (Get returned NotFound), so
+	// read the seeded object back.
+	var seeded appsv1.Deployment
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &seeded); err != nil {
+		t.Fatalf("Get after seed: %v", err)
+	}
+	ref, ok := resourceFieldRef(&seeded, "MEM_LIMIT")
+	if !ok {
+		t.Fatalf("MEM_LIMIT resourceFieldRef missing after seed")
+	}
+	if ref.ContainerName != "" {
+		t.Fatalf("seed reference containerName = %q, want empty (current container)", ref.ContainerName)
+	}
+
+	// A second field manager adds only containerName to the desired reference:
+	// an EXTRA live key inside an atomic field that the one-way subset
+	// comparison cannot see, since it walks only the keys the render asserts.
+	var live appsv1.Deployment
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &live); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !setResourceFieldRefContainerName(&live, "MEM_LIMIT", "not-in-this-pod") {
+		t.Fatalf("could not locate the resourceFieldRef to drift")
+	}
+	if err := cl.Update(ctx, &live, client.FieldOwner("kubectl")); err != nil {
+		t.Fatalf("Update (add containerName): %v", err)
+	}
+
+	// The drift event itself: the marker is still fresh, but the atomic
+	// selector comparison demands the whole value to match (default semantics
+	// applied), so the subset blind spot does NOT apply. applyIfChanged must
+	// issue exactly one corrective apply NOW.
+	ac2, err := toApplyConfiguration(build())
+	if err != nil {
+		t.Fatalf("toApplyConfiguration #2: %v", err)
+	}
+	var probeDrift appsv1.Deployment
+	if _, err := applyIfChanged(ctx, cl, &probeDrift, dep, ac2); err != nil {
+		t.Fatalf("applyIfChanged (drift event): %v", err)
+	}
+	if wc.applies != 2 {
+		t.Errorf("drift-event reconcile issued %d total applies; want 2 (seed + exactly 1 corrective, caught immediately)", wc.applies)
+	}
+
+	// Read the live object back: the corrective apply must have RESTORED the
+	// whole selector — containerName unset again — not just refreshed the
+	// timestamp. A refreshed timestamp alone would not fix pod-startup
+	// semantics: under the Recreate strategy the replacement pod would still
+	// fail to resolve the added name.
+	var restored appsv1.Deployment
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &restored); err != nil {
+		t.Fatalf("Get after corrective apply: %v", err)
+	}
+	ref, ok = resourceFieldRef(&restored, "MEM_LIMIT")
+	if !ok {
+		t.Fatalf("MEM_LIMIT resourceFieldRef missing after corrective apply")
+	}
+	if ref.ContainerName != "" {
+		t.Errorf("reference still containerName=%q after corrective apply; want empty (whole selector restored)", ref.ContainerName)
+	}
+	if ref.Resource != "limits.memory" {
+		t.Errorf("reference resource = %q after corrective apply; want limits.memory", ref.Resource)
+	}
+	if ref.Divisor.Cmp(resource.MustParse("1Mi")) != 0 {
+		t.Errorf("reference divisor = %q after corrective apply; want 1Mi", ref.Divisor.String())
+	}
+
+	// The next reconcile skips: the marker is fresh and the selector is
+	// restored, so the atomic comparison passes and no further apply is issued.
+	ac3, err := toApplyConfiguration(build())
+	if err != nil {
+		t.Fatalf("toApplyConfiguration #3: %v", err)
+	}
+	var probeAfter appsv1.Deployment
+	if _, err := applyIfChanged(ctx, cl, &probeAfter, dep, ac3); err != nil {
+		t.Fatalf("applyIfChanged (after): %v", err)
+	}
+	if wc.applies != 2 {
+		t.Errorf("post-correction reconcile issued %d apply(s); want 0 (skip, selector restored + marker fresh)", wc.applies-2)
+	}
+}
+
+// TestApplyIfChanged_ResourceFieldRefDefaultDivisorSkips pins the healthy side
+// of the same comparison (review vllmop-189-nle P2): a render that leaves the
+// divisor unset serializes it as the zero quantity "0", while a live object may
+// carry the default "1" — the value the control plane gives an unset divisor
+// (the kubelet substitutes exactly that, and validation treats zero as unset).
+// "0" and "1" are the same effective divisor, so the defaulted live object must
+// SKIP, never re-apply. The fake client applies no API-server defaulting, so
+// the live divisor is set to "1" by hand to model the defaulted live object.
+func TestApplyIfChanged_ResourceFieldRefDefaultDivisorSkips(t *testing.T) {
+	scheme := fullScheme(t)
+	ctx := context.Background()
+	build := func() *appsv1.Deployment {
+		return buildDeploymentWith(unsetDivisorResourceFieldEnvConfig(), "vi", "ns", 1)
+	}
+
+	var wc writeCounter
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(wc.funcs()).Build()
+
+	// Seed: the render's unset divisor serializes as "0"; the seeded live
+	// object carries the same "0".
+	dep := build()
+	ac, err := toApplyConfiguration(dep)
+	if err != nil {
+		t.Fatalf("toApplyConfiguration (seed): %v", err)
+	}
+	var live0 appsv1.Deployment
+	if _, err := applyIfChanged(ctx, cl, &live0, dep, ac); err != nil {
+		t.Fatalf("seed applyIfChanged: %v", err)
+	}
+	if wc.applies != 1 {
+		t.Fatalf("seed issued %d applies, want 1 (create)", wc.applies)
+	}
+	var seeded appsv1.Deployment
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &seeded); err != nil {
+		t.Fatalf("Get after seed: %v", err)
+	}
+	ref, ok := resourceFieldRef(&seeded, "MEM_LIMIT")
+	if !ok {
+		t.Fatalf("MEM_LIMIT resourceFieldRef missing after seed")
+	}
+	if ref.Divisor.Cmp(resource.MustParse("0")) != 0 {
+		t.Fatalf("seed reference divisor = %q, want 0 (the render's serialization of an unset divisor)", ref.Divisor.String())
+	}
+
+	// Sanity: the skip already holds with the render's own serialization on
+	// both sides ("0" vs "0") — an unset divisor must never be drift against
+	// itself.
+	acSame, err := toApplyConfiguration(build())
+	if err != nil {
+		t.Fatalf("toApplyConfiguration (same): %v", err)
+	}
+	var probeSame appsv1.Deployment
+	if _, err := applyIfChanged(ctx, cl, &probeSame, dep, acSame); err != nil {
+		t.Fatalf("applyIfChanged (same divisor): %v", err)
+	}
+	if wc.applies != 1 {
+		t.Errorf("same-divisor reconcile issued %d apply(s); want 0 (skip)", wc.applies-1)
+	}
+
+	// Model the defaulted live object: the divisor the control plane gives an
+	// unset divisor is "1". (The fake client does not default, so set it by
+	// hand the way an API-server-defaulted object would carry it.)
+	var live appsv1.Deployment
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &live); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !setResourceFieldRefDivisor(&live, "MEM_LIMIT", resource.MustParse("1")) {
+		t.Fatalf("could not locate the resourceFieldRef to default")
+	}
+	if err := cl.Update(ctx, &live, client.FieldOwner("kubectl")); err != nil {
+		t.Fatalf("Update (default divisor): %v", err)
+	}
+
+	// The defaulted live object must skip: "0" (unset) and "1" (the default)
+	// are the same effective divisor — Kubernetes default semantics, not drift.
+	// Without the default-normalizing comparison this mismatches and re-applies
+	// forever (the very churn the skip gate exists to cut).
+	acDefaulted, err := toApplyConfiguration(build())
+	if err != nil {
+		t.Fatalf("toApplyConfiguration (defaulted): %v", err)
+	}
+	var probeDefaulted appsv1.Deployment
+	if _, err := applyIfChanged(ctx, cl, &probeDefaulted, dep, acDefaulted); err != nil {
+		t.Fatalf("applyIfChanged (defaulted divisor): %v", err)
+	}
+	if wc.applies != 1 {
+		t.Errorf("defaulted-divisor reconcile issued %d apply(s); want 0 (unset divisor \"0\" equals the default \"1\")", wc.applies-1)
 	}
 }
 
