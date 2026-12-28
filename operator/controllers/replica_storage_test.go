@@ -774,7 +774,11 @@ func TestReconcileStorageReadyConditionStableOnRepeatedUnsafeConfig(t *testing.T
 				return &VLLMInstanceReconciler{Client: c, APIReader: c}
 			},
 			getCondition: func(o client.Object) *metav1.Condition {
-				return findStorageCondition(o.(*vllmv1alpha1.VLLMInstance).Status.Conditions)
+				instance, ok := o.(*vllmv1alpha1.VLLMInstance)
+				if !ok {
+					return nil
+				}
+				return findStorageCondition(instance.Status.Conditions)
 			},
 		},
 		{
@@ -786,7 +790,11 @@ func TestReconcileStorageReadyConditionStableOnRepeatedUnsafeConfig(t *testing.T
 				return &LongContextInstanceReconciler{Client: c, APIReader: c}
 			},
 			getCondition: func(o client.Object) *metav1.Condition {
-				return findStorageCondition(o.(*vllmv1alpha1.LongContextInstance).Status.Conditions)
+				instance, ok := o.(*vllmv1alpha1.LongContextInstance)
+				if !ok {
+					return nil
+				}
+				return findStorageCondition(instance.Status.Conditions)
 			},
 		},
 	}
@@ -845,7 +853,7 @@ func TestReconcileStorageReadyConditionStableOnRepeatedUnsafeConfig(t *testing.T
 				}
 				if !condN.LastTransitionTime.Time.Equal(ltt1.Time) {
 					t.Errorf("StorageReady LastTransitionTime refreshed on Reconcile #%d: %v -> %v (want unchanged; it misstates when the unsafe condition began)",
-						i, ltt1.Time.Format("15:04:05.000000"), condN.LastTransitionTime.Time.Format("15:04:05.000000"))
+						i, ltt1.Format("15:04:05.000000"), condN.LastTransitionTime.Format("15:04:05.000000"))
 				}
 			}
 		})
