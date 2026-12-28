@@ -78,6 +78,21 @@ const lastApplyTimeAnnotation = "vllm.aatchison.io/last-applied-at"
 // compromise.
 const applyResyncPeriod = 10 * time.Minute
 
+// resyncRetryDelay is the short, strictly positive requeue used when a resync
+// deadline is due or has already passed by the time the reconcile finishes
+// scheduling it. controller-runtime only schedules a delayed item for a
+// strictly positive RequeueAfter and FORGETS a request whose RequeueAfter is 0
+// (v0.24 controller.go: the success branch enqueues only on Requeue ||
+// RequeueAfter > 0). A child deadline can cross between applyIfChanged's
+// freshness check and the controller's return — the reconcile reads both children
+// again and computes the delay after the Deployment may already have been due for
+// a moment — and a forward clock jump can do the same. Returning 0 there would
+// drop a quiet Ready key past the ten-minute promise, and the one-minute poll
+// paths would lose their poll through min(delay, time.Minute) (review
+// vllmop-189-nld P2). One second requeues promptly so the next reconcile issues
+// the due apply, which re-stamps the marker and returns to the regular cadence.
+const resyncRetryDelay = 1 * time.Second
+
 // applyIfChanged issues the SSA apply of ac only when the live object at the
 // desired object's key does not already reflect the desired configuration.
 // `live` must be a fresh zero-valued object of the same type as `desired`; it
@@ -237,12 +252,14 @@ func skipResyncDeadline(liveU map[string]any) time.Time {
 }
 
 // nextResyncIn returns how long until the earliest of the given resync
-// deadlines, for scheduling a reconcile's RequeueAfter. It is clamped to
-// [0, applyResyncPeriod]: a deadline in the past yields 0 (requeue promptly),
-// and a deadline beyond the period (or no deadline at all — a zero time) yields
-// the full period, so a stray future marker can never push the safety net out
-// further than one period. When no child carries a deadline the full period is
-// returned, so a Ready workload still wakes to re-check its own resync.
+// deadlines, for scheduling a reconcile's RequeueAfter. A deadline that is due or
+// has passed yields resyncRetryDelay — a short, strictly positive delay, never 0,
+// because controller-runtime forgets a request whose RequeueAfter is 0 (see
+// resyncRetryDelay). A deadline beyond the period (or no deadline at all — a zero
+// time) yields the full period, so a stray future marker can never push the
+// safety net out further than one period. When no child carries a deadline the
+// full period is returned, so a Ready workload still wakes to re-check its own
+// resync.
 func nextResyncIn(now time.Time, deadlines ...time.Time) time.Duration {
 	earliest := time.Time{}
 	for _, d := range deadlines {
@@ -257,8 +274,10 @@ func nextResyncIn(now time.Time, deadlines ...time.Time) time.Duration {
 		return applyResyncPeriod
 	}
 	d := earliest.Sub(now)
-	if d < 0 {
-		return 0
+	if d <= 0 {
+		// Due or passed: requeue promptly with a positive delay so the request is
+		// not forgotten (a 0 RequeueAfter is dropped by the workqueue).
+		return resyncRetryDelay
 	}
 	if d > applyResyncPeriod {
 		return applyResyncPeriod
@@ -472,16 +491,39 @@ func unstructuredContent(ac runtime.ApplyConfiguration) (map[string]any, bool) {
 // as a complete value, (b) the API server injects no defaults inside it (exact
 // equality must not mismatch a healthy object), and (c) an extra live entry
 // would change the field's semantics. Fields failing (b) — containers, ports,
-// tolerations, env — keep the tolerant per-element subset comparison. Any atomic
-// field the builder renders but that is not listed here is still corrected
-// within applyResyncPeriod by the resync safety net in applyIfChanged, so a
-// missed path is a bounded delay, not a permanent skip.
+// tolerations, and the env list as a whole — keep the tolerant per-element subset
+// comparison. Any atomic field the builder renders but that is not listed here is
+// still corrected within applyResyncPeriod by the resync safety net in
+// applyIfChanged, so a missed path is a bounded delay, not a permanent skip.
+//
+// The env key references are the third member of this class. A preset can supply
+// EnvVar references (builder merges them via MergeEnv), and the v1 OpenAPI schema
+// marks ConfigMapKeySelector and SecretKeySelector atomic. For a rendered
+// required reference {name, key} a second manager can add optional: true — an
+// EXTRA live key the one-way subset comparison cannot see, since it walks only
+// desired keys. That flips a required configuration reference to optional, so a
+// newly created pod can start with configuration the preset requires missing,
+// while existing pods stay Ready and the desired hash stays current (review
+// vllmop-189-nld P2). The env LIST still uses the tolerant per-element subset
+// comparison (it is a granular list and a changed env name is ordinary drift the
+// hash gate covers), but each key reference under valueFrom is compared as a
+// whole atomic value: containers is a granular list whose elements inherit its
+// path, so the path below is stable across every container. The API server
+// injects no default inside a key reference, so exact equality does not mismatch
+// a healthy object.
 var atomicFieldPaths = map[string]bool{
 	"spec.selector": true,
 	// HF-token and API-key credential projections (see the doc above). The
 	// path is the same for both volumes because volumes is a granular list and
 	// its elements inherit the list path.
 	"spec.template.spec.volumes.secret.items": true,
+	// EnvVar valueFrom key references (see the doc above). The paths are stable
+	// across every container because containers is a granular list and its
+	// elements inherit the list path. ConfigMapKeySelector and SecretKeySelector
+	// are atomic in the v1 schema; an added optional: true on a required reference
+	// must not be skipped while the marker is fresh.
+	"spec.template.spec.containers.env.valueFrom.configMapKeyRef": true,
+	"spec.template.spec.containers.env.valueFrom.secretKeyRef":    true,
 }
 
 // satisfiedBy reports whether the live object already realizes every field
@@ -514,12 +556,15 @@ var atomicFieldPaths = map[string]bool{
 //
 // The one exception is a field the API server treats as atomic (see
 // atomicFieldPaths): there the subset check is unsafe because an EXTRA live
-// entry changes the field's meaning, so those paths demand exact equality. Two
+// entry changes the field's meaning, so those paths demand exact equality. Three
 // cases matter — Service/Deployment spec.selector (a hand-added selector key
 // that matches no pod would otherwise be skipped forever, leaving the Service
-// with zero endpoints, review vllmop-189-nla P1) and the credential projection
+// with zero endpoints, review vllmop-189-nla P1), the credential projection
 // volumes[].secret.items (a second manager adding an item mode 0777 would
-// otherwise leave the token file world-readable, review vllmop-189-nlb P2).
+// otherwise leave the token file world-readable, review vllmop-189-nlb P2), and
+// the env valueFrom ConfigMap/Secret key references (a second manager adding
+// optional: true to a required reference would otherwise let a new pod start
+// without required configuration, review vllmop-189-nld P2).
 //
 // The comparison is deliberately conservative in the safe direction: anything
 // it cannot prove satisfied reads as "apply needed" (an idempotent SSA apply,

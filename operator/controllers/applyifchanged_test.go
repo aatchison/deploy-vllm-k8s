@@ -960,9 +960,12 @@ func TestApplyIfChanged_ResyncSafetyNet(t *testing.T) {
 
 // TestNextResyncIn pins the helper that turns child resync deadlines into a
 // RequeueAfter. The contract the controllers rely on: the earliest non-zero
-// deadline wins; a deadline in the past yields 0 (requeue promptly); a deadline
-// beyond the period — or no deadline at all — yields the full period, so a stray
-// future marker can never push the safety net out further than one period.
+// deadline wins; a deadline that is due or has passed yields resyncRetryDelay — a
+// short, strictly positive delay, NEVER 0, because controller-runtime forgets a
+// request whose RequeueAfter is 0 (a quiet Ready key would go unscheduled past the
+// ten-minute promise, review vllmop-189-nld P2); a deadline beyond the period — or
+// no deadline at all — yields the full period, so a stray future marker can never
+// push the safety net out further than one period.
 func TestNextResyncIn(t *testing.T) {
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	period := applyResyncPeriod
@@ -975,14 +978,22 @@ func TestNextResyncIn(t *testing.T) {
 		{"no deadlines → full period", nil, period},
 		{"all zero → full period", []time.Time{{}, {}}, period},
 		{"earliest wins", []time.Time{now.Add(7 * time.Minute), now.Add(3 * time.Minute), now.Add(9 * time.Minute)}, 3 * time.Minute},
-		{"past deadline clamps to 0", []time.Time{now.Add(-time.Minute)}, 0},
+		{"past deadline → short positive retry, never 0", []time.Time{now.Add(-time.Minute)}, resyncRetryDelay},
+		{"deadline exactly now → short positive retry, never 0", []time.Time{now}, resyncRetryDelay},
+		{"earliest past wins over later future", []time.Time{now.Add(5 * time.Minute), now.Add(-2 * time.Second)}, resyncRetryDelay},
 		{"future beyond period clamps to period", []time.Time{now.Add(30 * time.Minute)}, period},
 		{"exact deadline preserved", []time.Time{now.Add(5 * time.Minute)}, 5 * time.Minute},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := nextResyncIn(now, tc.deadlines...); got != tc.want {
+			got := nextResyncIn(now, tc.deadlines...)
+			if got != tc.want {
 				t.Errorf("nextResyncIn(%v) = %v, want %v", tc.deadlines, got, tc.want)
+			}
+			// The lost-wake-up invariant: a scheduled resync must never be 0 or
+			// negative, or controller-runtime drops the request.
+			if got <= 0 {
+				t.Errorf("nextResyncIn(%v) = %v, want a strictly positive delay (0 is forgotten by the workqueue)", tc.deadlines, got)
 			}
 		})
 	}
@@ -1019,10 +1030,12 @@ func TestResyncOverdue_FutureAndUnparseable(t *testing.T) {
 
 // TestApplyIfChanged_ReturnsResyncDeadline pins the round-c change: applyIfChanged
 // returns the next resync deadline so the controllers can schedule a reconcile by
-// the EARLIEST child deadline. An apply returns applyTime + period; a skip
-// returns the live marker's time + period. Both land within (now, now+period], so
-// a Ready workload requeues to re-check its own resync instead of waiting for an
-// unrelated event to wake the controller.
+// the EARLIEST child deadline. An apply returns applyTime + period; a skip returns
+// the LIVE marker's time + period — critically NOT now + period, so a skip does not
+// restart the full period on every reconcile (which would strand a workload whose
+// marker is, say, 9 minutes old for another full period). The skip assertion pins
+// the deadline to the backdated marker's time + period, which a "restart the full
+// period" regression would miss by five minutes.
 func TestApplyIfChanged_ReturnsResyncDeadline(t *testing.T) {
 	scheme := fullScheme(t)
 	ctx := context.Background()
@@ -1046,21 +1059,50 @@ func TestApplyIfChanged_ReturnsResyncDeadline(t *testing.T) {
 		t.Errorf("apply deadline = %v, want within (now, now+%v]", deadline, applyResyncPeriod)
 	}
 
-	// Skip path: a fresh marker returns markerTime + period, also within the cap.
+	// Skip path with a KNOWN backdated marker (5 minutes old — still fresh, so the
+	// skip gates pass). The returned deadline must be marker + period, i.e. ~now +
+	// 5min, NOT now + period. A skip that restarted the full period would return
+	// ~now + 10min and fail this assertion.
+	backdate := time.Now().Add(-5 * time.Minute)
+	var cur appsv1.Deployment
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &cur); err != nil {
+		t.Fatalf("Get (backdate): %v", err)
+	}
+	if cur.Annotations == nil {
+		cur.Annotations = map[string]string{}
+	}
+	cur.Annotations[lastApplyTimeAnnotation] = backdate.UTC().Format(time.RFC3339)
+	if err := cl.Update(ctx, &cur); err != nil {
+		t.Fatalf("Update (backdate marker): %v", err)
+	}
+	// Read the stored marker back (RFC3339 carries second precision) so the
+	// expected deadline is computed from exactly what the comparator will parse.
+	var stored appsv1.Deployment
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &stored); err != nil {
+		t.Fatalf("Get (stored marker): %v", err)
+	}
+	storedMarker, err := time.Parse(time.RFC3339, stored.Annotations[lastApplyTimeAnnotation])
+	if err != nil {
+		t.Fatalf("parse stored marker %q: %v", stored.Annotations[lastApplyTimeAnnotation], err)
+	}
+
 	freshAC, err := toApplyConfiguration(buildTestDeployment("vi", "ns", 1))
 	if err != nil {
 		t.Fatalf("toApplyConfiguration (fresh): %v", err)
 	}
 	var probe appsv1.Deployment
+	before := wc.applies
 	deadline2, err := applyIfChanged(ctx, cl, &probe, dep, freshAC)
 	if err != nil {
-		t.Fatalf("applyIfChanged (fresh): %v", err)
+		t.Fatalf("applyIfChanged (backdated fresh): %v", err)
 	}
-	if wc.applies != 1 {
-		t.Fatalf("fresh-marker reconcile issued %d apply(s); want 0 (skip)", wc.applies-1)
+	if wc.applies != before {
+		t.Fatalf("backdated-marker reconcile issued %d apply(s); want 0 (skip, marker still fresh)", wc.applies-before)
 	}
-	if deadline2.IsZero() || deadline2.Before(now) || deadline2.After(time.Now().Add(applyResyncPeriod)) {
-		t.Errorf("skip deadline = %v, want within (now, now+%v]", deadline2, applyResyncPeriod)
+	wantDeadline := storedMarker.Add(applyResyncPeriod)
+	if diff := deadline2.Sub(wantDeadline); diff > 2*time.Second || diff < -2*time.Second {
+		t.Errorf("skip deadline = %v, want marker+period = %v (±2s); a skip that restarts the full period would return ~now+%v instead",
+			deadline2, wantDeadline, applyResyncPeriod)
 	}
 }
 
@@ -1096,15 +1138,34 @@ func setConfigMapRefOptional(dep *appsv1.Deployment, envName string, optional bo
 	return false
 }
 
-// TestApplyIfChanged_ConfigMapRefDriftResynced is the round-c regression for the
-// missed atomic ConfigMap reference change (review vllmop-189-nlc P2). A preset
-// renders a ConfigMap key reference (name + key, required). A second manager adds
-// optional: true — an EXTRA live key the one-way subset comparison cannot see, so
-// with a fresh marker the skip gate would suppress the correction and a new pod
-// could start without the configuration the preset requires. The resync safety
-// net closes that: once the marker is overdue the net forces a corrective apply
-// within the period instead of letting the drift survive indefinitely.
-func TestApplyIfChanged_ConfigMapRefDriftResynced(t *testing.T) {
+// configMapRefOptional reads back the Optional field of the named env var's
+// ConfigMapKeyRef: nil means the reference is required (the key must exist), a
+// non-nil pointer is whatever value the live object carries. It fails the test's
+// assumptions by returning ok=false when the var or reference is absent.
+func configMapRefOptional(dep *appsv1.Deployment, envName string) (optional *bool, ok bool) {
+	for i := range dep.Spec.Template.Spec.Containers {
+		c := &dep.Spec.Template.Spec.Containers[i]
+		for j := range c.Env {
+			if c.Env[j].Name == envName && c.Env[j].ValueFrom != nil && c.Env[j].ValueFrom.ConfigMapKeyRef != nil {
+				return c.Env[j].ValueFrom.ConfigMapKeyRef.Optional, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// TestApplyIfChanged_ConfigMapRefDriftCorrected is the round-d regression for the
+// required ConfigMap key becoming optional (review vllmop-189-nld P2). A preset
+// renders a ConfigMap key reference (name + key, required). ConfigMapKeySelector
+// is atomic in the schema, so the reference is compared as a whole value: a second
+// manager adding optional: true — an EXTRA live key the one-way subset comparison
+// cannot see — is caught on the drift event itself, not deferred to the resync
+// period. The corrective forced SSA apply restores the required reference (drops
+// the added optional), and the next reconcile skips. The round-c version of this
+// test only proved the resync net eventually fired after a manual backdate; this
+// one proves the atomic comparison corrects immediately and reads the reference
+// back.
+func TestApplyIfChanged_ConfigMapRefDriftCorrected(t *testing.T) {
 	scheme := fullScheme(t)
 	ctx := context.Background()
 	build := func() *appsv1.Deployment {
@@ -1114,7 +1175,8 @@ func TestApplyIfChanged_ConfigMapRefDriftResynced(t *testing.T) {
 	var wc writeCounter
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(wc.funcs()).Build()
 
-	// Seed: creates the Deployment and stamps hash + fresh marker.
+	// Seed: creates the Deployment and stamps hash + fresh marker. The reference
+	// is required (optional unset).
 	dep := build()
 	ac, err := toApplyConfiguration(dep)
 	if err != nil {
@@ -1127,8 +1189,18 @@ func TestApplyIfChanged_ConfigMapRefDriftResynced(t *testing.T) {
 	if wc.applies != 1 {
 		t.Fatalf("seed issued %d applies, want 1 (create)", wc.applies)
 	}
+	// The created reference is required (optional unset). live0 is not populated on
+	// the create path (Get returned NotFound), so read the live object back.
+	var seeded appsv1.Deployment
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &seeded); err != nil {
+		t.Fatalf("Get after seed: %v", err)
+	}
+	if opt, ok := configMapRefOptional(&seeded, "CONFIG_FILE"); !ok || opt != nil {
+		t.Fatalf("seed reference optional = %v (ok=%v), want nil (required)", opt, ok)
+	}
 
-	// A second field manager adds optional: true to the ConfigMap reference.
+	// A second field manager adds optional: true to the ConfigMap reference — an
+	// extra live key on an atomic field.
 	var live appsv1.Deployment
 	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &live); err != nil {
 		t.Fatalf("Get: %v", err)
@@ -1140,61 +1212,49 @@ func TestApplyIfChanged_ConfigMapRefDriftResynced(t *testing.T) {
 		t.Fatalf("Update (add optional): %v", err)
 	}
 
-	// Fresh marker: the subset comparison cannot see the extra optional key, so
-	// the skip gate suppresses the correction. That is exactly the blind spot the
-	// resync net exists to bound — it is NOT a permanent skip, as the next case
-	// proves the net fires within the period.
+	// The drift event itself: the marker is still fresh, but the atomic key
+	// reference comparison demands exact equality, so the subset blind spot does
+	// NOT apply. applyIfChanged must issue exactly one corrective apply NOW.
 	ac2, err := toApplyConfiguration(build())
 	if err != nil {
 		t.Fatalf("toApplyConfiguration #2: %v", err)
 	}
-	var probeFresh appsv1.Deployment
-	if _, err := applyIfChanged(ctx, cl, &probeFresh, dep, ac2); err != nil {
-		t.Fatalf("applyIfChanged (fresh): %v", err)
+	var probeDrift appsv1.Deployment
+	if _, err := applyIfChanged(ctx, cl, &probeDrift, dep, ac2); err != nil {
+		t.Fatalf("applyIfChanged (drift event): %v", err)
 	}
-	if wc.applies != 1 {
-		t.Errorf("fresh-marker reconcile with drifted ref issued %d apply(s); want 0 (subset comparison cannot see the extra key)", wc.applies-1)
-	}
-
-	// Backdate the marker beyond the period: the resync net must now fire.
-	var cur appsv1.Deployment
-	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &cur); err != nil {
-		t.Fatalf("Get (backdate): %v", err)
-	}
-	if cur.Annotations == nil {
-		cur.Annotations = map[string]string{}
-	}
-	cur.Annotations[lastApplyTimeAnnotation] = time.Now().Add(-applyResyncPeriod - time.Minute).UTC().Format(time.RFC3339)
-	if err := cl.Update(ctx, &cur); err != nil {
-		t.Fatalf("Update (backdate marker): %v", err)
+	if wc.applies != 2 {
+		t.Errorf("drift-event reconcile issued %d total applies; want 2 (seed + exactly 1 corrective, caught immediately)", wc.applies)
 	}
 
-	// Overdue marker: the resync net issues exactly one corrective apply even
-	// though the hash matches and the subset comparison would pass — the drift is
-	// caught within the period, not stranded.
+	// Read the live object back: the corrective apply must have RESTORED the
+	// required reference (dropped the added optional: true), not just refreshed
+	// the timestamp. A refreshed timestamp alone would not fix pod-startup
+	// semantics.
+	var restored appsv1.Deployment
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(dep), &restored); err != nil {
+		t.Fatalf("Get after corrective apply: %v", err)
+	}
+	opt, ok := configMapRefOptional(&restored, "CONFIG_FILE")
+	if !ok {
+		t.Fatalf("CONFIG_FILE reference missing after corrective apply")
+	}
+	if opt != nil {
+		t.Errorf("reference still optional=%v after corrective apply; want nil (required restored)", *opt)
+	}
+
+	// The next reconcile skips: the marker is fresh and the reference is restored,
+	// so the atomic comparison passes and no further apply is issued.
 	ac3, err := toApplyConfiguration(build())
 	if err != nil {
 		t.Fatalf("toApplyConfiguration #3: %v", err)
 	}
-	var probeOverdue appsv1.Deployment
-	if _, err := applyIfChanged(ctx, cl, &probeOverdue, dep, ac3); err != nil {
-		t.Fatalf("applyIfChanged (overdue): %v", err)
-	}
-	if wc.applies != 2 {
-		t.Errorf("overdue-marker reconcile with drifted ref issued %d apply(s); want exactly 1 (resync safety net)", wc.applies-1)
-	}
-
-	// The corrective apply re-stamped a fresh marker; the next reconcile skips.
-	ac4, err := toApplyConfiguration(build())
-	if err != nil {
-		t.Fatalf("toApplyConfiguration #4: %v", err)
-	}
 	var probeAfter appsv1.Deployment
-	if _, err := applyIfChanged(ctx, cl, &probeAfter, dep, ac4); err != nil {
+	if _, err := applyIfChanged(ctx, cl, &probeAfter, dep, ac3); err != nil {
 		t.Fatalf("applyIfChanged (after): %v", err)
 	}
 	if wc.applies != 2 {
-		t.Errorf("post-resync reconcile issued %d apply(s); want 0 (marker refreshed)", wc.applies-2)
+		t.Errorf("post-correction reconcile issued %d apply(s); want 0 (skip, reference restored + marker fresh)", wc.applies-2)
 	}
 }
 
